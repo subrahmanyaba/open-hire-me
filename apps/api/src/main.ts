@@ -1,5 +1,6 @@
 import { loadConfig } from './core/config';
 import { createContainer } from './core/container';
+import { formatSeedSummary, seedPlatform } from './core/seed/seed-platform';
 import { buildServer } from './core/server';
 import { startWorkers } from './core/workers';
 
@@ -21,6 +22,13 @@ async function main(): Promise<void> {
   if (config.runWorkers) {
     const workers = await startWorkers(container);
     app.log.info(`workers started in-process: ${workers.features.join(', ')}`);
+  }
+
+  if (config.seedOnBoot) {
+    // Memory mode starts empty: seed the demo through the real pipeline before accepting traffic.
+    await app.ready();
+    const summary = await seedPlatform(app, container, { log: (l) => app.log.info(l) });
+    console.log(formatSeedSummary(summary, config.webBaseUrl));
   }
 
   await app.listen({ host: config.host, port: config.port });
