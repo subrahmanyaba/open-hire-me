@@ -16,8 +16,8 @@ import { candidateLabel } from '@/components/matches-table';
 import { EmptyState, ErrorState, LoadingState, PageHeader } from '@/components/states';
 import { TraceButton } from '@/components/trace-drawer';
 import { useApproveMatch, useJobs, useMatch, useMatches, useRejectMatch } from '@/lib/queries';
-import type { EvidenceCitation, JobMatch } from '@/lib/types';
-import { asArray, asString, cn, fmtRelative, humanize, isRecord, toPct } from '@/lib/utils';
+import { RUBRIC_MAX, type EvidenceCitation, type FairnessNotes as FairnessNotesData, type JobMatch } from '@/lib/types';
+import { asArray, cn, fmtRelative, humanize, isRecord, pct100 } from '@/lib/utils';
 
 export default function ApprovalsPage() {
   return (
@@ -66,7 +66,7 @@ function ApprovalsInner() {
               <ul className="space-y-1" role="listbox" aria-label="Pending matches">
                 {items.map((m) => {
                   const active = m.id === selectedId;
-                  const pct = toPct(m.overallScore);
+                  const pct = pct100(m.overallScore);
                   return (
                     <li key={m.id}>
                       <button
@@ -84,7 +84,7 @@ function ApprovalsInner() {
                           <span className="tabular text-sm font-semibold">{pct == null ? '—' : Math.round(pct)}</span>
                         </div>
                         <div className="mt-1 flex items-center justify-between gap-2">
-                          <span className="truncate text-xs text-muted-foreground">{m.job?.title ?? jobTitle(m.jobId) ?? 'Job'}</span>
+                          <span className="truncate text-xs text-muted-foreground">{m.jobTitle ?? jobTitle(m.jobId) ?? 'Job'}</span>
                           {m.verdict && <StatusBadge value={m.verdict} className="text-[10px]" />}
                         </div>
                       </button>
@@ -118,8 +118,8 @@ function MatchReview({ id, jobTitle, onDone }: { id: string; jobTitle: (id: stri
 
 function MatchDetail({ m, jobTitle, onDone }: { m: JobMatch; jobTitle: (id: string) => string | undefined; onDone: () => void }) {
   const evidence = asArray<EvidenceCitation>(m.evidence).filter((e) => e && typeof e.quote === 'string');
-  const rubric = asArray<{ key: string; label?: string; criterion?: string; score: number; weight?: number; rationale?: string }>(m.scores?.rubric);
-  const hard = asArray<{ name: string; passed: boolean; detail?: string }>(m.scores?.hardConstraints);
+  const rubric = m.rubricScores ?? [];
+  const hard = m.hardConstraints ?? [];
   const profileText = m.redactedProfile?.text;
   const redactions = asArray<{ type?: string }>(m.redactedProfile?.redactions);
   const redactionCounts = redactions.reduce<Record<string, number>>((acc, r) => {
@@ -143,7 +143,7 @@ function MatchDetail({ m, jobTitle, onDone }: { m: JobMatch; jobTitle: (id: stri
               <StatusBadge value={m.state} />
             </div>
             <p className="text-sm text-muted-foreground">
-              For <strong className="text-foreground">{m.job?.title ?? jobTitle(m.jobId) ?? 'job'}</strong> · scored {fmtRelative(m.createdAt)}
+              For <strong className="text-foreground">{m.jobTitle ?? jobTitle(m.jobId) ?? 'job'}</strong> · scored {fmtRelative(m.createdAt)}
             </p>
             <div className="flex flex-wrap gap-4 text-sm">
               <span>
@@ -154,6 +154,7 @@ function MatchDetail({ m, jobTitle, onDone }: { m: JobMatch; jobTitle: (id: stri
                 <EyeOff className="h-3.5 w-3.5" /> Blind review — {redactions.length} PII item{redactions.length === 1 ? '' : 's'} redacted
               </span>
             </div>
+            {m.summary && <p className="text-sm">{m.summary}</p>}
             {m.gaps?.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 <span className="text-muted-foreground">Gaps for interviewer:</span>
@@ -189,11 +190,13 @@ function MatchDetail({ m, jobTitle, onDone }: { m: JobMatch; jobTitle: (id: stri
                   key={r.key}
                   label={
                     <>
-                      {r.label ?? r.criterion ?? humanize(r.key)}
+                      {r.label ?? humanize(r.key)}
                       {r.weight != null && <span className="ml-1 text-xs font-normal text-muted-foreground">(w {r.weight <= 1 ? `${Math.round(r.weight * 100)}%` : r.weight})</span>}
                     </>
                   }
-                  value={toPct(r.score)}
+                  value={r.score}
+                  max={RUBRIC_MAX}
+                  suffix={`/${RUBRIC_MAX}`}
                   hint={r.rationale}
                 />
               ))
@@ -302,54 +305,50 @@ function MatchDetail({ m, jobTitle, onDone }: { m: JobMatch; jobTitle: (id: stri
   );
 }
 
-function noteText(n: unknown): string | null {
-  if (typeof n === 'string') return n;
-  if (isRecord(n)) return asString(n.note) ?? asString(n.message) ?? asString(n.text) ?? asString(n.detail) ?? null;
-  return null;
-}
-
-function FairnessNotes({ value }: { value: unknown }) {
-  if (value == null) return <p className="text-sm text-muted-foreground">No fairness notes recorded.</p>;
-  const list = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.notes) ? value.notes : null;
-  if (list) {
-    if (list.length === 0) return <p className="text-sm text-muted-foreground">No concerns flagged.</p>;
-    return (
-      <ul className="space-y-2">
-        {list.map((n, i) => {
-          const text = noteText(n);
-          const severity = isRecord(n) ? asString(n.severity) ?? asString(n.level) : undefined;
-          const tag = isRecord(n) ? asString(n.type) ?? asString(n.category) ?? asString(n.check) : undefined;
-          return (
-            <li key={i} className="flex items-start gap-2 text-sm">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" aria-hidden />
-              <div className="min-w-0">
-                {(tag || severity) && (
-                  <div className="mb-0.5 flex gap-1">
-                    {tag && <Badge tone="slate">{humanize(tag)}</Badge>}
-                    {severity && <Badge tone={/high/i.test(severity) ? 'red' : /med/i.test(severity) ? 'amber' : 'green'}>{humanize(severity)}</Badge>}
-                  </div>
-                )}
-                {text ? <p>{text}</p> : <JsonView value={n} maxHeight="max-h-40" />}
-              </div>
+function FairnessNotes({ value }: { value: FairnessNotesData | null }) {
+  if (!value) return <p className="text-sm text-muted-foreground">No fairness notes recorded.</p>;
+  const redactions = Object.entries(value.redactionSummary ?? {});
+  const warnings = [...(value.proxySignalWarnings ?? []), ...(value.notes ?? [])];
+  const unverified = value.unverifiedCitations ?? [];
+  return (
+    <div className="space-y-3 text-sm">
+      <p className="flex items-start gap-2">
+        <ShieldCheck className={cn('mt-0.5 h-4 w-4 shrink-0', value.protectedAttributesExcluded ? 'text-emerald-500' : 'text-amber-500')} aria-hidden />
+        <span>{value.statement ?? (value.protectedAttributesExcluded ? 'Protected attributes were excluded before scoring.' : 'Protected-attribute exclusion not confirmed.')}</span>
+      </p>
+      {redactions.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {redactions.map(([k, n]) => (
+            <Badge key={k} tone="slate" className="font-mono text-[11px]">
+              {k} × {n}
+            </Badge>
+          ))}
+        </div>
+      )}
+      {(value.droppedFields?.length ?? 0) > 0 && (
+        <p className="text-xs text-muted-foreground">Withheld from the scorer: {value.droppedFields!.map(humanize).join(', ')}</p>
+      )}
+      {warnings.length > 0 && (
+        <ul className="space-y-1.5">
+          {warnings.map((w, i) => (
+            <li key={i} className="flex items-start gap-2">
+              <Badge tone="amber" className="shrink-0">
+                Proxy
+              </Badge>
+              <span>{w}</span>
             </li>
-          );
-        })}
-      </ul>
-    );
-  }
-  if (isRecord(value)) {
-    return (
-      <dl className="space-y-2 text-sm">
-        {Object.entries(value).map(([k, v]) => (
-          <div key={k}>
-            <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{humanize(k)}</dt>
-            <dd>{typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : <JsonView value={v} maxHeight="max-h-40" />}</dd>
-          </div>
-        ))}
-      </dl>
-    );
-  }
-  return <p className="text-sm">{String(value)}</p>;
+          ))}
+        </ul>
+      )}
+      {unverified.length > 0 && (
+        <p className="text-xs text-red-600 dark:text-red-400">{unverified.length} model citation(s) could not be verified against the profile and were dropped.</p>
+      )}
+      <p className="text-xs text-muted-foreground">
+        LLM invoked: {value.llmInvoked ? 'yes' : 'no (hard constraints failed)'}
+        {value.llmInputHash && <span className="font-mono"> · input sha256 {value.llmInputHash.slice(0, 12)}…</span>}
+      </p>
+    </div>
+  );
 }
 
 function DecisionSummary({ m }: { m: JobMatch }) {

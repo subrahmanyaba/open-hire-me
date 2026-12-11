@@ -47,16 +47,29 @@ export function humanize(value: string | null | undefined): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-/**
- * Normalizes a score to 0..100. Values in [0,1] are treated as fractions, values in (1,10] as a 10-point scale,
- * anything larger as already being a percentage.
+/*
+ * Score scales are explicit (see the API's docs/CONTRACTS.md section 10): every helper below states its input scale.
+ *   - match overallScore, interview caliberScore + dimensions, report matchScore/caliberScore: 0..100 -> pct100
+ *   - matching rubric criterion score: 0..RUBRIC_MAX (5)                                            -> rubricPct
+ *   - vector similarity / fractions: 0..1                                                           -> fractionPct
  */
-export function toPct(score: number | null | undefined): number | null {
+
+/** A 0..100 score, clamped (null-safe). */
+export function pct100(score: number | null | undefined): number | null {
   if (score == null || !Number.isFinite(score)) return null;
-  let v = score;
-  if (v <= 1) v *= 100;
-  else if (v <= 10) v *= 10;
-  return Math.max(0, Math.min(100, v));
+  return Math.max(0, Math.min(100, score));
+}
+
+/** A matching rubric score (0..5) as a percentage. */
+export function rubricPct(score: number | null | undefined, max = 5): number | null {
+  if (score == null || !Number.isFinite(score)) return null;
+  return pct100((score / max) * 100);
+}
+
+/** A 0..1 fraction as a percentage. */
+export function fractionPct(v: number | null | undefined): number | null {
+  if (v == null || !Number.isFinite(v)) return null;
+  return pct100(v * 100);
 }
 
 export function shortId(id: string | null | undefined): string {

@@ -110,7 +110,9 @@ export function useCreateJob() {
   return useMutation({
     mutationFn: (input: CreateJobInput) => api.jobs.create(input),
     onSuccess: (job) => {
-      toast.success('Job submitted', { description: `OnboardingAgent is decomposing "${job.title}".` });
+      // POST /jobs runs the OnboardingAgent synchronously; on an LLM failure the job stays DRAFT with onboardingError.
+      if (job.onboardingError) toast.warning('Job saved as draft', { description: `Onboarding failed: ${job.onboardingError}. Retry by activating the job.` });
+      else toast.success('Job onboarded', { description: `"${job.title}" was decomposed and is now eligible for batch sourcing.` });
       void invalidate(qk.jobs, qk.summary);
     },
     onError: onError('Could not create job'),

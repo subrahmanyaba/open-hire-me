@@ -11,7 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState, PageHeader, QueryState } from '@/components/states';
 import { useHitlSettings, useJobs, useReports, useSetHitl } from '@/lib/queries';
-import { fmtRelative, shortId, toPct } from '@/lib/utils';
+import { fmtRelative, pct100, shortId } from '@/lib/utils';
 
 export default function ReportsPage() {
   const reports = useReports();
@@ -44,16 +44,17 @@ export default function ReportsPage() {
                 </TableHeader>
                 <TableBody>
                   {items.map((r) => {
-                    const cal = toPct(r.caliberScore ?? r.brief?.caliberScore);
-                    const mat = toPct(r.matchScore ?? r.brief?.matchScore);
+                    const cal = pct100(r.caliberScore);
+                    const mat = pct100(r.matchScore);
                     return (
                       <TableRow key={r.id} className="cursor-pointer" onClick={() => router.push(`/reports/${r.id}`)}>
                         <TableCell>
                           <Link href={`/reports/${r.id}`} className="font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                            {r.candidate?.fullName ?? r.brief?.headline ?? `Candidate #${shortId(r.candidateId).toUpperCase()}`}
+                            {r.candidateFirstName ?? `Candidate #${shortId(r.candidateId).toUpperCase()}`}
                           </Link>
+                          {r.headline && <span className="block max-w-[22rem] truncate text-xs text-muted-foreground">{r.headline}</span>}
                         </TableCell>
-                        <TableCell className="text-muted-foreground">{r.job?.title ?? jobTitle(r.jobId)}</TableCell>
+                        <TableCell className="text-muted-foreground">{r.jobTitle ?? jobTitle(r.jobId)}</TableCell>
                         <TableCell>
                           <StatusBadge value={r.status} />
                         </TableCell>

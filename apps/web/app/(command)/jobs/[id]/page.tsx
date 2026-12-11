@@ -17,7 +17,7 @@ import { isApiStatus } from '@/lib/api';
 import { useJob, useMatches, useSetJobStatus } from '@/lib/queries';
 import { MATCH_STATES, type Job, type JobState, type MatchState } from '@/lib/types';
 import { statusLabel } from '@/lib/status';
-import { asArray, fmtDateTime, fmtRelative, humanize } from '@/lib/utils';
+import { fmtDateTime, fmtRelative, humanize } from '@/lib/utils';
 
 export default function JobDetailPage() {
   const params = useParams<{ id: string }>();
@@ -54,9 +54,8 @@ function BackLink() {
 function JobDetail({ job }: { job: Job }) {
   const decomposing = job.state === 'DRAFT' || !job.criteria;
   const c = job.criteria ?? {};
-  const rubric = asArray<{ key: string; label?: string; criterion?: string; weight: number; description?: string }>(job.rubric)
-    .filter((r) => r && typeof r.weight === 'number')
-    .map((r) => ({ ...r, label: r.label ?? r.criterion }));
+  // Rubric weights are normalized (sum to 1); `label` and `criterion` are aliases.
+  const rubric = job.rubric ?? [];
 
   return (
     <>
@@ -205,9 +204,8 @@ function StateControls({ job }: { job: Job }) {
   const mutation = useSetJobStatus(job.id);
   const [confirmClose, setConfirmClose] = React.useState(false);
   const go = (s: JobState) => mutation.mutate(s);
-  // Prefer the API's allowedTransitions; fall back to the contract's JobState table.
-  const fallback: Record<JobState, JobState[]> = { DRAFT: [], ACTIVE_SOURCING: ['PAUSED', 'CLOSED'], PAUSED: ['ACTIVE_SOURCING', 'CLOSED'], CLOSED: [] };
-  const allowed = job.allowedTransitions ?? fallback[job.state] ?? [];
+  // The API computes the valid next states from the job state machine.
+  const allowed = job.allowedTransitions;
   const can = (s: JobState) => allowed.includes(s);
   const busy = mutation.isPending;
   return (

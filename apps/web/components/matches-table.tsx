@@ -7,15 +7,17 @@ import { StatusBadge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useTraceDrawer } from '@/components/trace-drawer';
 import type { JobMatch } from '@/lib/types';
-import { asString, fmtRelative, isRecord, shortId, toPct } from '@/lib/utils';
+import { asString, fmtRelative, isRecord, pct100, shortId } from '@/lib/utils';
 
-/** Display label for a match's candidate. Approval views stay blind (no name) until approved. */
-export function candidateLabel(m: Pick<JobMatch, 'candidateId' | 'candidate' | 'redactedProfile'>, blind = false): string {
-  if (!blind && m.candidate?.fullName) return m.candidate.fullName;
+/**
+ * Display label for a match's candidate. Match views are blind by design (the API never returns name or contact
+ * details for a JobMatch), so candidates are shown by an alias plus their redacted headline.
+ */
+export function candidateLabel(m: Pick<JobMatch, 'candidateId' | 'candidate' | 'redactedProfile'>, withHeadline = false): string {
   const fields = m.redactedProfile?.fields;
-  const headline = isRecord(fields) ? asString(fields.headline) : undefined;
+  const headline = m.candidate?.headline ?? (isRecord(fields) ? asString(fields.headline) : undefined);
   const alias = `Candidate #${shortId(m.candidateId).toUpperCase()}`;
-  return headline ? `${alias} · ${headline}` : alias;
+  return withHeadline && headline ? `${alias} · ${headline}` : alias;
 }
 
 export function MatchesTable({ matches, showJob = false }: { matches: JobMatch[]; showJob?: boolean }) {
@@ -38,14 +40,14 @@ export function MatchesTable({ matches, showJob = false }: { matches: JobMatch[]
       </TableHeader>
       <TableBody>
         {matches.map((m) => {
-          const score = toPct(m.overallScore);
+          const score = pct100(m.overallScore);
           return (
             <TableRow key={m.id}>
               <TableCell className="max-w-[16rem]">
                 <span className="block truncate font-medium">{candidateLabel(m)}</span>
                 {m.candidate?.headline && <span className="block truncate text-xs text-muted-foreground">{m.candidate.headline}</span>}
               </TableCell>
-              {showJob && <TableCell className="text-muted-foreground">{m.job?.title ?? shortId(m.jobId)}</TableCell>}
+              {showJob && <TableCell className="text-muted-foreground">{m.jobTitle ?? shortId(m.jobId)}</TableCell>}
               <TableCell>
                 <StatusBadge value={m.state} />
               </TableCell>

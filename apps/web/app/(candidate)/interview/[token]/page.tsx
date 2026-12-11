@@ -23,8 +23,6 @@ interface ChatMsg {
   createdAt?: string;
 }
 
-const DEFAULT_MAX_TURNS = 8;
-
 function toChat(msgs: InterviewMessage[] | undefined): ChatMsg[] {
   return (msgs ?? [])
     .slice()
@@ -78,13 +76,11 @@ export default function InterviewPage() {
 }
 
 function InterviewRoom({ token, initial, refetch }: { token: string; initial: InterviewView; refetch: () => Promise<{ data?: InterviewView }> }) {
-  const session = initial.session;
-  const maxTurns = session?.maxTurns || DEFAULT_MAX_TURNS;
-  const initialStatus = String(initial.status ?? session?.status ?? 'NOT_STARTED');
-
+  // The interview feature fixes the 6-8 turn budget when the session is created; every response carries it.
+  const [maxTurns, setMaxTurns] = React.useState<number>(initial.maxTurns);
   const [messages, setMessages] = React.useState<ChatMsg[]>(() => toChat(initial.messages));
-  const [status, setStatus] = React.useState<string>(initialStatus);
-  const [turn, setTurn] = React.useState<number>(session?.currentTurn ?? 0);
+  const [status, setStatus] = React.useState<string>(initial.status);
+  const [turn, setTurn] = React.useState<number>(initial.currentTurn);
   const [typing, setTyping] = React.useState(false);
   const [starting, setStarting] = React.useState(false);
   const [draft, setDraft] = React.useState('');
@@ -98,12 +94,12 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, typing]);
 
-  const syncFrom = (v: Partial<InterviewView> | undefined) => {
+  const syncFrom = (v: InterviewView | undefined) => {
     if (!v) return;
-    if (v.messages) setMessages(toChat(v.messages));
-    if (v.session?.currentTurn != null) setTurn(v.session.currentTurn);
-    const st = v.status ?? v.session?.status;
-    if (st) setStatus(String(st));
+    setMessages(toChat(v.messages));
+    setTurn(v.currentTurn);
+    setMaxTurns(v.maxTurns);
+    setStatus(v.status);
   };
 
   const start = async () => {
@@ -111,7 +107,8 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
     setTyping(true);
     try {
       const res = await api.interview.start(token);
-      if (res && (res.messages || res.session)) syncFrom(res);
+      setMaxTurns(res.maxTurns);
+      setTurn(res.turn);
       const fresh = await refetch();
       syncFrom(fresh.data);
       setStatus((s) => (s === 'NOT_STARTED' ? 'IN_PROGRESS' : s));
@@ -134,9 +131,10 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
     try {
       const res = await api.interview.send(token, content);
       if (res.reply) {
-        setMessages((m) => [...m, { id: `reply-${Date.now()}`, role: 'INTERVIEWER', content: res.reply as string, createdAt: new Date().toISOString() }]);
+        setMessages((m) => [...m, { id: `reply-${Date.now()}`, role: 'INTERVIEWER', content: res.reply, createdAt: new Date().toISOString() }]);
       }
-      if (typeof res.turn === 'number') setTurn(res.turn);
+      setTurn(res.turn);
+      setMaxTurns(res.maxTurns);
       if (res.done) setStatus('COMPLETED');
     } catch (err) {
       setDraft(content);
@@ -158,7 +156,10 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
             <Bot className="h-5 w-5" />
           </span>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate font-semibold">AI Interview{initial.job?.title ? ` · ${initial.job.title}` : ''}</h1>
+            <h1 className="truncate font-semibold">
+              AI Interview · {initial.job.title}
+              <span className="font-normal text-muted-foreground"> @ {initial.job.client}</span>
+            </h1>
             <p className="flex items-center gap-1 text-xs text-muted-foreground">
               <span className={cn('h-1.5 w-1.5 rounded-full', done ? 'bg-slate-400' : started ? 'bg-emerald-500' : 'bg-amber-500')} aria-hidden />
               {done ? 'Completed' : started ? 'Live' : 'Waiting to start'}
@@ -178,7 +179,7 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
               <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary/10 text-primary">
                 <Bot className="h-8 w-8" />
               </span>
-              <h2 className="text-xl font-semibold">{initial.candidateName ? `Welcome, ${initial.candidateName.split(' ')[0]}` : 'Welcome to your interview'}</h2>
+              <h2 className="text-xl font-semibold">Welcome to your interview</h2>
               <p className="text-sm text-muted-foreground">
                 This is a {maxTurns}-turn adaptive chat interview covering technical and behavioral topics. Answer in your own words — specific examples help.
                 The interviewer may ask follow-ups when an answer is vague.

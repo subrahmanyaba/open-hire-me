@@ -2,7 +2,7 @@
 
 import * as React from 'react';
 import { scoreTone, toneFill, type Tone } from '@/lib/status';
-import { cn, humanize, toPct } from '@/lib/utils';
+import { cn, humanize, pct100 } from '@/lib/utils';
 
 /** Labeled horizontal bar for a 0..100 value. */
 export function ScoreBar({
@@ -45,9 +45,9 @@ export function ScoreBar({
   );
 }
 
-/** Semi-circular gauge for a 0..100 score. */
+/** Semi-circular gauge for a 0..100 score (match overallScore, caliber score). */
 export function ScoreGauge({ value, label = 'Score', size = 180 }: { value: number | null | undefined; label?: string; size?: number }) {
-  const pct = toPct(value);
+  const pct = pct100(value);
   const r = 70;
   const circumference = Math.PI * r;
   const filled = pct == null ? 0 : (pct / 100) * circumference;

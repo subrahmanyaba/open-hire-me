@@ -3,11 +3,13 @@ import type {
   AgentRun,
   AuditLog,
   ClientReport,
+  ClientReportDetail,
   CreateJobInput,
+  InboxThread,
+  InterviewScore,
   Health,
   HiringDecision,
   HitlSettings,
-  InterviewSession,
   InterviewTurnResult,
   InterviewView,
   Job,
@@ -17,6 +19,7 @@ import type {
   OutreachThread,
   PipelineSummary,
   ReplyIntent,
+  ReplyResult,
   ScheduleBooking,
   ScheduleInfo,
   SourcedCandidate,
@@ -24,7 +27,11 @@ import type {
   TraceFilter,
 } from './types';
 
-export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api').replace(/\/+$/, '');
+/** NEXT_PUBLIC_API_URL may be the API origin (http://localhost:4000) or include the /api prefix - both work. */
+export const API_URL = (() => {
+  const base = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api').replace(/\/+$/, '');
+  return base.endsWith('/api') ? base : `${base}/api`;
+})();
 
 /** Identity used for HITL actions (approve / reject / sign-off). No auth in the demo. */
 export const RECRUITER = 'demo.recruiter@agency.test';
@@ -107,9 +114,8 @@ function warnShape(kind: string, data: unknown) {
   }
 }
 
-/** List endpoints return `{ items }`; tolerate a bare array too. */
+/** Every list endpoint returns `{ items: T[] }`. */
 function items<T>(data: unknown): T[] {
-  if (Array.isArray(data)) return data as T[];
   const parsed = ItemsEnvelope.safeParse(data);
   if (parsed.success) return parsed.data.items as T[];
   warnShape('list', data);
@@ -134,12 +140,11 @@ export const api = {
     get: async (id: string) => entity<Job>(await get(`/jobs/${enc(id)}`)),
     create: async (input: CreateJobInput) => entity<Job>(await post('/jobs', input)),
     setStatus: async (id: string, status: JobState) =>
-      entity<Job>(await request('PATCH', `/jobs/${enc(id)}/status`, { body: { status } })),
+      entity<Job>(await request('PATCH', `/jobs/${enc(id)}/status`, { body: { status, actor: RECRUITER } })),
   },
 
   sourcing: {
-    run: (jobIds?: string[]) =>
-      post<Partial<SourcingBatch> & { batchId?: string }>('/sourcing/batches/run', jobIds?.length ? { jobIds } : {}),
+    run: (jobIds?: string[]) => post<SourcingBatch>('/sourcing/batches/run', jobIds?.length ? { jobIds, requestedBy: RECRUITER } : { requestedBy: RECRUITER }),
     batches: async () => items<SourcingBatch>(await get('/sourcing/batches')),
     batch: async (id: string) => entity<SourcingBatch>(await get(`/sourcing/batches/${enc(id)}`)),
     candidates: async (batchId?: string) => items<SourcedCandidate>(await get('/sourcing/candidates', { batchId })),
@@ -154,10 +159,10 @@ export const api = {
   },
 
   outreach: {
-    inbox: async () => items<OutreachThread>(await get('/inbox')),
+    inbox: async () => items<InboxThread>(await get('/inbox')),
     thread: async (id: string) => entity<OutreachThread>(await get(`/outreach/threads/${enc(id)}`)),
-    reply: (id: string, body: string) => post<unknown>(`/outreach/threads/${enc(id)}/reply`, { body }),
-    simulateReply: (id: string, intent: ReplyIntent) => post<unknown>(`/outreach/threads/${enc(id)}/simulate-reply`, { intent }),
+    reply: (id: string, body: string) => post<ReplyResult>(`/outreach/threads/${enc(id)}/reply`, { body }),
+    simulateReply: (id: string, intent: ReplyIntent) => post<ReplyResult>(`/outreach/threads/${enc(id)}/simulate-reply`, { intent }),
   },
 
   schedule: {
@@ -167,21 +172,22 @@ export const api = {
 
   interview: {
     get: (token: string) => get<InterviewView>(`/interview/${enc(token)}`),
-    start: (token: string) => post<Partial<InterviewView>>(`/interview/${enc(token)}/start`),
+    start: (token: string) => post<InterviewTurnResult>(`/interview/${enc(token)}/start`),
     send: (token: string, content: string) => post<InterviewTurnResult>(`/interview/${enc(token)}/messages`, { content }),
-    score: (sessionId: string) => get<Partial<InterviewSession>>(`/interview/sessions/${enc(sessionId)}/score`),
+    score: (sessionId: string) => get<InterviewScore>(`/interview/sessions/${enc(sessionId)}/score`),
   },
 
   reports: {
     list: async () => items<ClientReport>(await get('/reports')),
-    get: async (id: string) => entity<ClientReport>(await get(`/reports/${enc(id)}`)),
-    signoff: (matchId: string) => post<ClientReport>(`/reports/${enc(matchId)}/signoff`, { recruiter: RECRUITER }),
-    decision: (id: string, decision: HiringDecision) => post<ClientReport>(`/reports/${enc(id)}/decision`, { decision }),
+    /** id may be a reportId or a matchId. */
+    get: async (id: string) => entity<ClientReportDetail>(await get(`/reports/${enc(id)}`)),
+    signoff: (matchId: string) => post<unknown>(`/reports/${enc(matchId)}/signoff`, { recruiter: RECRUITER }),
+    decision: (id: string, decision: HiringDecision) => post<unknown>(`/reports/${enc(id)}/decision`, { decision, decidedBy: 'client' }),
   },
 
   settings: {
     hitl: () => get<HitlSettings>('/settings/hitl'),
-    setHitl: (gate2Enabled: boolean) => request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled } }),
+    setHitl: (gate2Enabled: boolean) => request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled, updatedBy: RECRUITER } }),
   },
 
   agentRuns: async (filter: TraceFilter & { limit?: number } = {}) => {

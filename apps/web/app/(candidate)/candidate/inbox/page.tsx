@@ -11,7 +11,7 @@ import { Separator } from '@/components/ui/separator';
 import { EmptyState, ErrorState, LoadingState } from '@/components/states';
 import { findAppLink, Linkify } from '@/components/linkify';
 import { useInbox, useReply, useSimulateReply, useThread } from '@/lib/queries';
-import type { OutreachMessage, OutreachThread, ReplyIntent } from '@/lib/types';
+import type { InboxThread, OutreachMessage, ReplyIntent } from '@/lib/types';
 import { cn, fmtDateTime, fmtRelative } from '@/lib/utils';
 
 export default function CandidateInboxPage() {
@@ -64,12 +64,8 @@ export default function CandidateInboxPage() {
   );
 }
 
-function lastMessageOf(t: OutreachThread): OutreachMessage | undefined {
-  return t.lastMessage ?? (t.messages?.length ? t.messages[t.messages.length - 1] : undefined);
-}
-
-function ThreadListItem({ t, active, onSelect }: { t: OutreachThread; active: boolean; onSelect: () => void }) {
-  const last = lastMessageOf(t);
+function ThreadListItem({ t, active, onSelect }: { t: InboxThread; active: boolean; onSelect: () => void }) {
+  const last = t.lastMessage;
   return (
     <li>
       <button
@@ -82,23 +78,26 @@ function ThreadListItem({ t, active, onSelect }: { t: OutreachThread; active: bo
         )}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-sm font-semibold">{t.candidateName ?? t.candidateEmail ?? 'Candidate'}</span>
+          <span className={cn('truncate text-sm', t.unread ? 'font-bold' : 'font-semibold')}>
+            {t.candidateName ?? t.candidateEmail ?? 'Candidate'}
+            {t.unreadCount > 0 && <span className="tabular ml-1.5 rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">{t.unreadCount}</span>}
+          </span>
           <span className="shrink-0 text-[11px] text-muted-foreground">{fmtRelative(t.lastMessageAt)}</span>
         </div>
         <p className="truncate text-sm">{t.subject}</p>
         <div className="mt-1 flex items-center gap-2">
           <p className="line-clamp-1 flex-1 text-xs text-muted-foreground">{last?.body ?? ''}</p>
-          <StatusBadge value={t.status} className="text-[10px]" />
+          {t.state && <StatusBadge value={t.state} className="text-[10px]" />}
         </div>
       </button>
     </li>
   );
 }
 
-function ThreadView({ id, summary, onBack }: { id: string; summary?: OutreachThread; onBack: () => void }) {
+function ThreadView({ id, summary, onBack }: { id: string; summary?: InboxThread; onBack: () => void }) {
   const thread = useThread(id);
-  const t = thread.data ?? summary;
-  const messages = thread.data?.messages ?? summary?.messages ?? [];
+  const t = thread.data;
+  const messages = thread.data?.messages ?? [];
   const endRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
@@ -107,14 +106,16 @@ function ThreadView({ id, summary, onBack }: { id: string; summary?: OutreachThr
 
   if (thread.isLoading && !summary) return <LoadingState rows={6} className="p-4" />;
   if (thread.error && !t) return <ErrorState error={thread.error} onRetry={() => void thread.refetch()} className="m-4" />;
-  if (!t) return null;
+  if (!t) return summary ? <LoadingState rows={6} className="p-4" /> : null;
 
   const last = messages[messages.length - 1];
   const awaitingAgent = last?.direction === 'INBOUND';
   const allText = messages.map((m) => m.body).join('\n');
-  const scheduleLink = (t.scheduleToken ? `/schedule/${t.scheduleToken}` : null) ?? findAppLink(allText, 'schedule');
-  const interviewLink = findAppLink(allText, 'interview');
-  const closed = ['DECLINED', 'CLOSED'].includes(t.status);
+  // Thread status: OPEN -> AWAITING_SLOT -> SCHEDULED, or CLOSED after a decline.
+  const booked = !!t.bookedSlot;
+  const scheduleLink = !booked && t.scheduleToken && !t.scheduleLinkExpired ? `/schedule/${t.scheduleToken}` : null;
+  const interviewLink = t.bookedSlot?.interviewUrl ? new URL(t.bookedSlot.interviewUrl).pathname : findAppLink(allText, 'interview');
+  const closed = t.status === 'CLOSED';
 
   return (
     <>
@@ -128,7 +129,10 @@ function ThreadView({ id, summary, onBack }: { id: string; summary?: OutreachThr
             To: {t.candidateName ?? 'Candidate'} {t.candidateEmail ? `<${t.candidateEmail}>` : ''}
           </p>
         </div>
-        <StatusBadge value={t.status} />
+        <div className="flex flex-col items-end gap-1">
+          {t.state && <StatusBadge value={t.state} />}
+          <span className="text-[11px] text-muted-foreground">{t.jobTitle ? `${t.jobTitle} · ${t.client ?? ''}` : ''}</span>
+        </div>
       </header>
 
       {(scheduleLink || interviewLink) && (
@@ -182,7 +186,7 @@ function MessageCard({ m, candidateName }: { m: OutreachMessage; candidateName: 
         {m.intent && (
           <Badge tone={m.intent === 'POSITIVE_ACK' ? 'green' : m.intent === 'DECLINE' ? 'red' : 'amber'} className="text-[10px]">
             intent: {m.intent}
-            {m.intentConfidence != null && ` · ${Math.round((m.intentConfidence <= 1 ? m.intentConfidence * 100 : m.intentConfidence))}%`}
+            {m.intentConfidence != null && ` · ${Math.round(m.intentConfidence * 100)}%` /* confidence is 0..1 */}
           </Badge>
         )}
         <time className="ml-auto text-muted-foreground" dateTime={m.createdAt}>

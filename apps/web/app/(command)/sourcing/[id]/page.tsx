@@ -174,7 +174,7 @@ function CandidateRow({ c, jobTitle }: { c: SourcedCandidate; jobTitle: (id: str
         <div className="space-y-0.5">
           <div>
             <span className="font-medium text-foreground">{p.adapter ?? c.source}</span>
-            {p.confidence != null && <span> · conf {(p.confidence <= 1 ? p.confidence * 100 : p.confidence).toFixed(0)}%</span>}
+            {p.confidence != null && <span> · conf {(p.confidence * 100).toFixed(0)}%</span> /* provenance confidence is 0..1 */}
             {c.jobId && <span> · via {jobTitle(c.jobId)}</span>}
           </div>
           {p.query && (

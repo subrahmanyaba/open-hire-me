@@ -45,17 +45,18 @@ export interface JobCriteria {
   mustHaveSkills?: string[];
   niceToHaveSkills?: string[];
   minYearsExperience?: number;
-  location?: { allowed?: string[]; remotePolicy?: string };
+  location?: { city?: string; country?: string; remotePolicy?: RemotePolicy; timezones?: string[]; allowed?: string[] };
   seniority?: string;
   summary?: string;
 }
 
+/** Persisted rubric item (weights normalized to sum to 1). `label` and `criterion` are aliases. */
 export interface RubricItem {
   key: string;
-  label?: string;
-  criterion?: string;
+  label: string;
+  criterion: string;
   weight: number;
-  description?: string;
+  description: string;
 }
 
 export interface Job {
@@ -68,8 +69,12 @@ export interface Job {
   rubric: RubricItem[] | null;
   booleanQueries: string[];
   state: JobState;
-  /** Returned by GET /jobs/:id - valid next states for the state controls. */
-  allowedTransitions?: JobState[];
+  /** Valid next states for the state controls (every job view carries it). */
+  allowedTransitions: JobState[];
+  hasEmbedding: boolean;
+  embeddingDimensions: number;
+  /** Present on POST /jobs when the OnboardingAgent failed (job stays DRAFT; retry via PATCH status). */
+  onboardingError?: string | null;
   onboardedAt: string | null;
   lastSourcedAt: string | null;
   createdBy: string | null;
@@ -105,6 +110,8 @@ export interface Provenance {
   batchId?: string;
   trigger?: string;
   confidence?: number;
+  matchedJobIds?: string[];
+  seenOn?: string[];
 }
 
 export interface SourcedCandidate {
@@ -128,12 +135,22 @@ export interface SourcedCandidate {
   updatedAt: string;
 }
 
+// ---------------------------------------------------------------------------
+// Matching (GET /matches, /matches/:id) - blind views: no name, no contact details.
+// Scales: overallScore 0..100, vectorSimilarity cosine -1..1, rubric score 0..RUBRIC_MAX.
+// ---------------------------------------------------------------------------
+
+export const RUBRIC_MAX = 5;
+
 export interface RubricScore {
   key: string;
-  label?: string;
+  label: string;
+  /** 0..RUBRIC_MAX */
   score: number;
-  weight?: number;
+  weight: number;
   rationale?: string;
+  llmScore?: number;
+  capped?: boolean;
 }
 
 export interface HardConstraint {
@@ -142,36 +159,62 @@ export interface HardConstraint {
   detail?: string;
 }
 
-export interface MatchScores {
-  rubric?: RubricScore[];
-  hardConstraints?: HardConstraint[];
-}
-
 export interface EvidenceCitation {
-  criterion?: string;
+  criterion: string;
   quote: string;
   source?: string;
+  verified?: boolean;
 }
 
 export interface RedactedProfile {
   text?: string;
   fields?: Record<string, unknown>;
   redactions?: { type: string; valueHash?: string }[];
+  droppedFields?: string[];
+  summary?: string;
+}
+
+export interface FairnessNotes {
+  protectedAttributesExcluded?: boolean;
+  statement?: string;
+  redactionSummary?: Record<string, number>;
+  droppedFields?: string[];
+  llmInputHash?: string;
+  llmInvoked?: boolean;
+  proxySignalWarnings?: string[];
+  unverifiedCitations?: string[];
+  notes?: string[];
+}
+
+export interface ScoreComposition {
+  rubricScore: number;
+  similarityScore: number;
+  mustHaveCoverage: number;
+  weights: { rubric: number; similarity: number; coverage: number };
 }
 
 export interface JobMatch {
   id: string;
   jobId: string;
+  jobTitle: string | null;
+  jobClient: string | null;
   candidateId: string;
   batchId: string | null;
   state: MatchState;
   verdict: MatchVerdict | null;
+  /** 0..100 */
   overallScore: number | null;
+  /** cosine similarity, -1..1 (in practice 0..1) */
   vectorSimilarity: number | null;
-  scores: MatchScores | null;
-  evidence: EvidenceCitation[] | null;
-  fairnessNotes: Json | null;
+  summary: string | null;
+  rubricScores: RubricScore[];
+  hardConstraints: HardConstraint[];
+  scoreBreakdown: ScoreComposition | null;
+  evidence: EvidenceCitation[];
+  fairnessNotes: FairnessNotes | null;
   redactedProfile: RedactedProfile | null;
+  /** Blind, job-relevant facts only. */
+  candidate: { headline: string | null; yearsExperience: number | null; skills: string[] };
   gaps: string[];
   approvedBy: string | null;
   approvedAt: string | null;
@@ -182,10 +225,11 @@ export interface JobMatch {
   stateChangedAt: string;
   createdAt: string;
   updatedAt: string;
-  /** Optional relations the API may include. */
-  job?: Partial<Job>;
-  candidate?: Partial<SourcedCandidate>;
 }
+
+// ---------------------------------------------------------------------------
+// Outreach (GET /inbox, /outreach/threads/:id)
+// ---------------------------------------------------------------------------
 
 export interface OutreachMessage {
   id: string;
@@ -200,6 +244,35 @@ export interface OutreachMessage {
   createdAt: string;
 }
 
+/** GET /inbox item. */
+export interface InboxThread {
+  id: string;
+  matchId: string;
+  jobId: string;
+  candidateId: string;
+  candidateName: string | null;
+  candidateEmail: string | null;
+  jobTitle: string | null;
+  client: string | null;
+  subject: string;
+  status: string;
+  state: MatchState | null;
+  messageCount: number;
+  lastMessage: Pick<OutreachMessage, 'id' | 'direction' | 'kind' | 'body' | 'intent' | 'createdAt'> | null;
+  lastMessageAt: string;
+  unread: boolean;
+  unreadCount: number;
+  scheduleUrl: string | null;
+}
+
+export interface SlotView {
+  id: string;
+  startsAt: string;
+  durationMinutes: number;
+  label: string;
+}
+
+/** GET /outreach/threads/:id */
 export interface OutreachThread {
   id: string;
   matchId: string;
@@ -214,132 +287,190 @@ export interface OutreachThread {
   lastMessageAt: string;
   createdAt: string;
   updatedAt: string;
-  messages?: OutreachMessage[];
-  lastMessage?: OutreachMessage | null;
-  job?: Partial<Job>;
+  jobTitle: string | null;
+  client: string | null;
+  state: MatchState | null;
+  scheduleUrl: string | null;
+  scheduleLinkExpired: boolean | null;
+  bookedSlot: (SlotView & { interviewUrl: string | null }) | null;
+  unreadCount: number;
+  messages: OutreachMessage[];
 }
 
-export interface InterviewSlot {
-  id: string;
-  jobId: string | null;
-  startsAt: string;
-  durationMinutes: number;
-  bookedMatchId: string | null;
-  interviewToken: string | null;
-  bookedAt: string | null;
+/** POST /outreach/threads/:id/reply and /simulate-reply (201). */
+export interface ReplyResult {
+  message: OutreachMessage;
 }
+
+// ---------------------------------------------------------------------------
+// Scheduling (GET/POST /schedule/:token) - 404 unknown, 410 expired, 409 already booked
+// ---------------------------------------------------------------------------
 
 export interface ScheduleInfo {
-  slots: InterviewSlot[];
-  job?: Partial<Job> | null;
-  expiresAt?: string | null;
-  candidateName?: string | null;
-  /** Present once a slot is booked. */
-  booked?: boolean;
-  bookedSlot?: InterviewSlot | null;
-  interviewToken?: string | null;
-  interviewUrl?: string | null;
-  thread?: Partial<OutreachThread>;
+  token: string;
+  threadId: string;
+  matchState: MatchState;
+  job: { id: string; title: string; client: string };
+  jobTitle: string;
+  candidateFirstName: string;
+  expiresAt: string;
+  slots: SlotView[];
+  booked: (SlotView & { interviewToken: string | null; interviewUrl: string }) | null;
 }
 
 export interface ScheduleBooking {
-  slot?: InterviewSlot;
-  interviewToken?: string;
-  interviewUrl?: string;
-  [key: string]: unknown;
+  matchState: MatchState;
+  slot: SlotView;
+  interviewToken: string;
+  interviewUrl: string;
 }
+
+// ---------------------------------------------------------------------------
+// Interview (GET /interview/:token, POST start/messages, GET /interview/sessions/:id/score)
+// ---------------------------------------------------------------------------
 
 export interface InterviewMessage {
   id: string;
-  sessionId: string;
   role: InterviewRole;
   turn: number;
   content: string;
-  metadata: Json | null;
   createdAt: string;
 }
 
-export interface ScoreBreakdown {
-  technicalDepth?: number;
-  problemSolving?: number;
-  communication?: number;
-  roleFit?: number;
-  [key: string]: number | undefined;
-}
-
-export interface InterviewSession {
-  id: string;
-  matchId: string;
-  slotId: string | null;
-  interviewToken: string;
+export interface InterviewView {
+  sessionId: string;
   status: InterviewSessionStatus;
+  matchState: MatchState;
   modality: string;
   currentTurn: number;
+  /** Turn budget (6-8), fixed when the session is created. */
   maxTurns: number;
-  caliberScore: number | null;
-  scoreBreakdown: ScoreBreakdown | null;
-  strengths: string[];
-  redFlags: string[];
-  evidence: Json | null;
-  summary: string | null;
+  done: boolean;
   startedAt: string | null;
   completedAt: string | null;
-}
-
-export interface InterviewView {
-  session: InterviewSession | null;
+  job: { id: string; title: string; client: string };
+  slot: { id: string; startsAt: string; durationMinutes: number };
   messages: InterviewMessage[];
-  status: InterviewSessionStatus | string;
-  job?: Partial<Job> | null;
-  candidateName?: string | null;
-  slot?: InterviewSlot | null;
 }
 
 export interface InterviewTurnResult {
-  reply: string | null;
+  sessionId: string;
+  reply: string;
   done: boolean;
   turn: number;
+  maxTurns: number;
+}
+
+/** Caliber dimensions are 0..100. */
+export interface ScoreBreakdown {
+  technicalDepth: number;
+  problemSolving: number;
+  communication: number;
+  roleFit: number;
+  weights?: Record<string, number>;
+  rawWeighted?: number;
+  integrityPenalty?: number;
+  cappedDimensions?: string[];
+  formula?: string;
+}
+
+export interface IntegrityFlag {
+  type: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH';
+  turn: number;
+  detail: string;
+}
+
+export interface InterviewScore {
+  sessionId: string;
+  matchId: string;
+  status: InterviewSessionStatus;
+  /** 0..100 */
+  caliberScore: number;
+  breakdown: ScoreBreakdown;
+  strengths: string[];
+  redFlags: string[];
+  evidence: { dimension: string; quote: string; turn: number | null }[];
+  summary: string | null;
+  integrityFlags: IntegrityFlag[];
+  turns: number;
+  completedAt: string | null;
+  transcript: { role: InterviewRole; turn: number; content: string; metadata: Json | null }[];
+}
+
+// ---------------------------------------------------------------------------
+// Client feedback (GET /reports, /reports/:id). Routes accept a reportId OR a matchId.
+// ---------------------------------------------------------------------------
+
+export type HiringRecommendation = 'ADVANCE_TO_FINAL' | 'HOLD' | 'DO_NOT_ADVANCE';
+
+export interface AuditTrailEntry {
+  kind: 'AGENT_RUN' | 'HITL_DECISION' | 'AUDIT';
+  at: string;
+  actor: string;
+  action: string;
+  detail: string;
+  refId: string;
 }
 
 export interface ClientBrief {
-  headline?: string;
-  summary?: string;
-  matchScore?: number;
-  caliberScore?: number;
-  highlights?: string[];
-  risks?: string[];
-  strengths?: string[];
-  redFlags?: string[];
-  recommendation?: string;
-  transcriptHighlights?: (string | { quote?: string; dimension?: string; turn?: number })[];
-  scoreBreakdown?: ScoreBreakdown;
-  [key: string]: unknown;
+  version: number;
+  headline: string;
+  executiveSummary: string;
+  candidate: { candidateId: string; firstName: string };
+  job: { jobId: string; title: string; client: string };
+  matchAssessment: {
+    /** 0..100 */
+    blindMatchScore: number | null;
+    verdict: string | null;
+    /** rubric scores re-expressed on 0..100 */
+    rubric: { key: string; label: string; score: number | null; weight: number | null; rationale: string | null }[];
+    note: string;
+  };
+  interviewAssessment: {
+    caliberScore: number | null;
+    dimensions: { key: string; label: string; score: number | null }[];
+    summary: string | null;
+  };
+  topStrengths: string[];
+  risks: { risk: string; severity: 'LOW' | 'MEDIUM' | 'HIGH'; mitigation: string }[];
+  transcriptHighlights: { quote: string; turn: number | null; dimension: string; whyItMatters: string; verified: boolean }[];
+  recommendation: { action: HiringRecommendation; rationale: string; policyAction: HiringRecommendation; compositeScore: number | null };
+  highlightVerification?: { proposed: number; verified: number; dropped: string[] };
+  delivery?: { channel: string };
+  generatedAt: string;
 }
 
+/** GET /reports item. matchScore and caliberScore are 0..100. */
 export interface ClientReport {
   id: string;
   matchId: string;
   jobId: string;
+  jobTitle: string | null;
+  client: string | null;
   candidateId: string;
-  sessionId: string | null;
-  status: ClientReportStatus;
-  brief: ClientBrief | null;
+  candidateFirstName: string | null;
+  headline: string | null;
   matchScore: number | null;
   caliberScore: number | null;
-  recommendation: string | null;
+  recommendation: HiringRecommendation | null;
+  status: ClientReportStatus;
+  matchState: MatchState | null;
+  decision: HiringDecision | null;
   signedOffBy: string | null;
   signedOffAt: string | null;
   deliveredAt: string | null;
-  decision: HiringDecision | null;
+  deliveryChannel: string | null;
+  createdAt: string;
+}
+
+/** GET /reports/:id */
+export interface ClientReportDetail extends ClientReport {
+  sessionId: string | null;
   decidedBy: string | null;
   decidedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  job?: Partial<Job>;
-  candidate?: Partial<SourcedCandidate>;
-  match?: Partial<JobMatch>;
-  session?: Partial<InterviewSession>;
-  auditTrail?: AuditLog[];
+  brief: ClientBrief;
+  auditTrail: AuditTrailEntry[];
 }
 
 export interface AgentRun {
@@ -389,6 +520,7 @@ export interface PipelineSummary {
 
 export interface HitlSettings {
   gate2Enabled: boolean;
+  source?: 'setting' | 'config';
 }
 
 export interface Health {

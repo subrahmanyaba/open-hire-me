@@ -8,10 +8,9 @@ import { CalendarCheck, CalendarClock, CalendarX, Clock, Link2Off, Video } from 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ErrorState, LoadingState } from '@/components/states';
-import { findAppLink } from '@/components/linkify';
 import { isApiStatus } from '@/lib/api';
 import { useBookSlot, useSchedule } from '@/lib/queries';
-import type { InterviewSlot } from '@/lib/types';
+import type { SlotView } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 function useNow(intervalMs = 1000) {
@@ -94,12 +93,12 @@ export default function SchedulePage() {
   }
 
   const data = schedule.data!;
-  const bookedToken = book.data?.interviewToken ?? book.data?.slot?.interviewToken ?? data.interviewToken ?? data.bookedSlot?.interviewToken ?? null;
-  const bookedUrl = book.data?.interviewUrl ?? data.interviewUrl ?? null;
-  const interviewHref = bookedToken ? `/interview/${bookedToken}` : bookedUrl ? (findAppLink(bookedUrl, 'interview') ?? bookedUrl) : null;
-  const bookedSlot = book.data?.slot ?? data.bookedSlot ?? null;
+  // Booking response: { matchState, slot, interviewToken, interviewUrl }; GET: { booked: { ...slot, interviewToken, interviewUrl } | null }
+  const bookedToken = book.data?.interviewToken ?? data.booked?.interviewToken ?? null;
+  const interviewHref = bookedToken ? `/interview/${bookedToken}` : null;
+  const bookedSlot = book.data?.slot ?? data.booked ?? null;
 
-  if (book.isSuccess || data.booked || bookedToken) {
+  if (book.isSuccess || data.booked) {
     return (
       <Shell>
         <StatusPanel
@@ -129,7 +128,7 @@ export default function SchedulePage() {
     );
   }
 
-  const expiresAt = data.expiresAt ?? data.thread?.scheduleTokenExpiresAt ?? null;
+  const expiresAt = data.expiresAt;
   const remaining = expiresAt ? parseISO(expiresAt).getTime() - now : null;
   if (remaining != null && remaining <= 0) {
     return (
@@ -139,8 +138,9 @@ export default function SchedulePage() {
     );
   }
 
-  const slots = (data.slots ?? []).filter((s) => !s.bookedMatchId).sort((a, b) => a.startsAt.localeCompare(b.startsAt));
-  const days: { day: Date; slots: InterviewSlot[] }[] = [];
+  // The API only lists free slots.
+  const slots = [...data.slots].sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+  const days: { day: Date; slots: SlotView[] }[] = [];
   for (const s of slots) {
     const d = parseISO(s.startsAt);
     const g = days.find((x) => isSameDay(x.day, d));
@@ -157,7 +157,7 @@ export default function SchedulePage() {
               <CalendarClock className="h-5 w-5 text-primary" /> Pick your interview slot
             </CardTitle>
             <CardDescription className="mt-1">
-              {data.candidateName ? `Hi ${data.candidateName.split(' ')[0]} — ` : ''}
+              {data.candidateFirstName ? `Hi ${data.candidateFirstName} — ` : ''}
               {data.job?.title ? (
                 <>
                   AI chat interview for <strong className="text-foreground">{data.job.title}</strong>
@@ -223,7 +223,12 @@ export default function SchedulePage() {
           </div>
           {isApiStatus(book.error, 409) && (
             <p className="text-sm text-destructive" role="alert">
-              That slot was just taken — please pick another.
+              {book.error instanceof Error && book.error.message ? book.error.message : 'That slot was just taken — please pick another.'}
+            </p>
+          )}
+          {isApiStatus(book.error, 410) && (
+            <p className="text-sm text-destructive" role="alert">
+              This scheduling link has expired — reply to the recruiter&apos;s email to request a new one.
             </p>
           )}
         </CardContent>
