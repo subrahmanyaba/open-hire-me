@@ -1,0 +1,35 @@
+{
+  "name": "agentic-talent-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,magenta \"npm run dev -w @platform/api\" \"npm run dev -w @platform/web\"",
+    "dev:api": "npm run dev -w @platform/api",
+    "dev:web": "npm run dev -w @platform/web",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "seed": "npm run seed -w @platform/api",
+    "prisma:generate": "npm run prisma:generate -w @platform/api",
+    "db:push": "npm run db:push -w @platform/api"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "concurrently": "^9.2.1",
+    "tsx": "^4.20.6",
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "light-my-request": "6.6.0"
+  }
+}

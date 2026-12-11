@@ -1,0 +1,437 @@
+// Agentic Talent Platform - data model.
+// Persisted state is the integration surface between features (see docs/CONTRACTS.md).
+// Field names here are mirrored 1:1 by the in-memory store (src/core/contracts.ts MemoryStore).
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+  binaryTargets   = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum JobState {
+  DRAFT
+  ACTIVE_SOURCING
+  PAUSED
+  CLOSED
+}
+
+enum MatchState {
+  SOURCED
+  MATCHED
+  PENDING_HITL_APPROVAL
+  OUTREACH_SENT
+  ACKNOWLEDGED
+  SLOT_SELECTED
+  INTERVIEW_IN_PROGRESS
+  SCORED
+  CLIENT_NOTIFIED
+  HIRED
+  REJECTED
+}
+
+enum MatchVerdict {
+  STRONG_MATCH
+  BORDERLINE
+  REJECT
+}
+
+enum SourcingTrigger {
+  CRON
+  THRESHOLD
+  MANUAL
+}
+
+enum SourcingBatchStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum MessageDirection {
+  OUTBOUND
+  INBOUND
+}
+
+enum ReplyIntent {
+  POSITIVE_ACK
+  DECLINE
+  QUESTION
+}
+
+enum InterviewSessionStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum InterviewRole {
+  INTERVIEWER
+  CANDIDATE
+  SYSTEM
+}
+
+enum ClientReportStatus {
+  DRAFT
+  PENDING_SIGNOFF
+  DELIVERED
+}
+
+enum HiringDecision {
+  HIRED
+  REJECTED
+}
+
+enum AgentRunStatus {
+  SUCCESS
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding
+// ---------------------------------------------------------------------------
+
+model Job {
+  id             String    @id @default(cuid())
+  title          String
+  client         String
+  rawDescription String    @db.Text
+  /// { location, remote, minYears?, salaryRange? } as submitted by the recruiter
+  constraints    Json
+  /// Decomposed JD: { targetTitles[], mustHaveSkills[], niceToHaveSkills[], minYearsExperience, location: { allowed[], remotePolicy }, seniority, summary }
+  criteria       Json?
+  /// Weighted rubric: [{ key, label, weight, description }]
+  rubric         Json?
+  booleanQueries String[]  @default([])
+  state          JobState  @default(DRAFT)
+  /// pgvector column, written via raw SQL ($executeRaw) - Unsupported types are not in the Prisma client.
+  embedding      Unsupported("vector(1536)")?
+  /// Same embedding as JSON so the in-memory path and app-side cosine similarity work.
+  embeddingJson  Json?
+  onboardedAt    DateTime?
+  lastSourcedAt  DateTime?
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  matches JobMatch[]
+
+  @@index([state])
+}
+
+// ---------------------------------------------------------------------------
+// Sourcing
+// ---------------------------------------------------------------------------
+
+model SourcingBatch {
+  id                  String              @id @default(cuid())
+  trigger             SourcingTrigger
+  status              SourcingBatchStatus @default(PENDING)
+  /// Jobs this batch sourced for
+  jobIds              String[]            @default([])
+  requestedBy         String?
+  jobsProcessed       Int                 @default(0)
+  candidatesFound     Int                 @default(0)
+  candidatesNew       Int                 @default(0)
+  candidatesDuplicate Int                 @default(0)
+  /// Per-adapter/per-job stats, query log, etc.
+  stats               Json?
+  error               String?
+  startedAt           DateTime?
+  completedAt         DateTime?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  candidates SourcedCandidate[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+/// Staging ingestion store ("sourced_candidates"): raw profiles exactly as discovered.
+model SourcedCandidate {
+  id            String   @id @default(cuid())
+  /// Batch that first discovered this person
+  batchId       String
+  /// Job whose query surfaced the candidate (first discovery)
+  jobId         String?
+  /// LINKEDIN | GITHUB | OPEN_WEB | ...
+  source        String
+  externalId    String
+  /// sha256(source:externalId) or normalized email - one row per real person
+  dedupeKey     String   @unique
+  fullName      String
+  headline      String?
+  location      String?
+  email         String?
+  profileUrl    String?
+  yearsExperience Float?
+  skills        String[] @default([])
+  /// Full raw profile payload from the adapter (experience, education, summary, photoUrl...)
+  rawProfile    Json
+  /// { adapter, query, sourceUrl, fetchedAt, batchId, trigger, confidence }
+  provenance    Json
+  embedding     Unsupported("vector(1536)")?
+  embeddingJson Json?
+  lastSeenAt    DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  batch   SourcingBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  matches JobMatch[]
+
+  @@index([batchId])
+  @@index([source])
+}
+
+// ---------------------------------------------------------------------------
+// Matching (HITL gate 1)
+// ---------------------------------------------------------------------------
+
+model JobMatch {
+  id               String        @id @default(cuid())
+  jobId            String
+  /// SourcedCandidate.id
+  candidateId      String
+  batchId          String?
+  state            MatchState    @default(SOURCED)
+  verdict          MatchVerdict?
+  /// 0..100 blended score
+  overallScore     Float?
+  vectorSimilarity Float?
+  /// { rubric: [{ key, score, weight, rationale }], hardConstraints: [{ name, passed, detail }] }
+  scores           Json?
+  /// [{ criterion, quote, source }] exact profile citations
+  evidence         Json?
+  /// Bias/fairness audit notes
+  fairnessNotes    Json?
+  /// { text, fields, redactions: [{ type, valueHash }] } - what the scorer actually saw
+  redactedProfile  Json?
+  /// Skill gaps flagged for the interviewer
+  gaps             String[]      @default([])
+  approvedBy       String?
+  approvedAt       DateTime?
+  approvalNote     String?
+  rejectedBy       String?
+  rejectedAt       DateTime?
+  rejectedReason   String?
+  stateChangedAt   DateTime      @default(now())
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  job       Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  candidate SourcedCandidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  thread    OutreachThread?
+  session   InterviewSession?
+  report    ClientReport?
+
+  @@unique([jobId, candidateId])
+  @@index([state])
+  @@index([jobId, state])
+}
+
+// ---------------------------------------------------------------------------
+// Outreach
+// ---------------------------------------------------------------------------
+
+model OutreachThread {
+  id                     String    @id @default(cuid())
+  matchId                String    @unique
+  jobId                  String
+  candidateId            String
+  candidateName          String?
+  candidateEmail         String?
+  subject                String
+  /// OPEN | AWAITING_REPLY | SCHEDULING | SCHEDULED | DECLINED | CLOSED
+  status                 String    @default("OPEN")
+  scheduleToken          String?   @unique
+  scheduleTokenExpiresAt DateTime?
+  lastMessageAt          DateTime  @default(now())
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  match    JobMatch          @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  messages OutreachMessage[]
+
+  @@index([lastMessageAt])
+}
+
+model OutreachMessage {
+  id               String           @id @default(cuid())
+  threadId         String
+  direction        MessageDirection
+  /// INITIAL_OUTREACH | SCHEDULE_LINK | ANSWER | DECLINE_ACK | CONFIRMATION | CANDIDATE_REPLY
+  kind             String
+  subject          String?
+  body             String           @db.Text
+  /// Classified intent (INBOUND messages)
+  intent           ReplyIntent?
+  intentConfidence Float?
+  /// Idempotency key (e.g. 'outreach:{matchId}:initial') - prevents double-sends
+  idempotencyKey   String?          @unique
+  metadata         Json?
+  createdAt        DateTime         @default(now())
+
+  thread OutreachThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  @@index([threadId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Interview
+// ---------------------------------------------------------------------------
+
+model InterviewSlot {
+  id              String    @id @default(cuid())
+  /// Null = generic slot usable by any job
+  jobId           String?
+  startsAt        DateTime
+  durationMinutes Int       @default(30)
+  bookedMatchId   String?   @unique
+  interviewToken  String?   @unique
+  bookedAt        DateTime?
+  createdAt       DateTime  @default(now())
+
+  @@index([jobId, startsAt])
+}
+
+model InterviewSession {
+  id             String                 @id @default(cuid())
+  matchId        String                 @unique
+  slotId         String?                @unique
+  interviewToken String                 @unique
+  status         InterviewSessionStatus @default(NOT_STARTED)
+  /// CHAT today; VOICE/VIDEO via InterviewModalityAdapter later
+  modality       String                 @default("CHAT")
+  currentTurn    Int                    @default(0)
+  maxTurns       Int                    @default(7)
+  /// Interview plan: skills to probe, gaps from matching, difficulty ladder
+  plan           Json?
+  /// Integrity/consistency signals collected per turn
+  signals        Json?
+  /// 0..100 Candidate Caliber Score
+  caliberScore   Float?
+  /// { technicalDepth, problemSolving, communication, roleFit } each 0..100
+  scoreBreakdown Json?
+  strengths      String[]               @default([])
+  redFlags       String[]               @default([])
+  /// [{ dimension, quote, turn }]
+  evidence       Json?
+  summary        String?                @db.Text
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  match    JobMatch           @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  messages InterviewMessage[]
+}
+
+model InterviewMessage {
+  id        String        @id @default(cuid())
+  sessionId String
+  role      InterviewRole
+  turn      Int
+  content   String        @db.Text
+  /// { intent: 'PROBE'|'STEP_UP'|'NEW_TOPIC', skill, difficulty, vagueness, ... }
+  metadata  Json?
+  createdAt DateTime      @default(now())
+
+  session InterviewSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, turn])
+}
+
+// ---------------------------------------------------------------------------
+// Client feedback (HITL gate 2)
+// ---------------------------------------------------------------------------
+
+model ClientReport {
+  id             String             @id @default(cuid())
+  matchId        String             @unique
+  jobId          String
+  candidateId    String
+  sessionId      String?
+  status         ClientReportStatus @default(DRAFT)
+  /// Executive brief: { headline, summary, matchScore, caliberScore, highlights[], risks[], recommendation, transcriptHighlights[] }
+  brief          Json
+  matchScore     Float?
+  caliberScore   Float?
+  /// STRONG_HIRE | HIRE | LEAN_NO | NO_HIRE
+  recommendation String?
+  signedOffBy    String?
+  signedOffAt    DateTime?
+  deliveredAt    DateTime?
+  decision       HiringDecision?
+  decidedBy      String?
+  decidedAt      DateTime?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  match JobMatch @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Observability & settings
+// ---------------------------------------------------------------------------
+
+model AgentRun {
+  id            String         @id @default(cuid())
+  agentName     String
+  featureName   String
+  batchId       String?
+  jobId         String?
+  candidateId   String?
+  matchId       String?
+  toolCallsJson Json
+  tokensUsed    Int            @default(0)
+  latencyMs     Int            @default(0)
+  status        AgentRunStatus
+  error         String?
+  model         String?
+  input         Json?
+  output        Json?
+  startedAt     DateTime
+  finishedAt    DateTime
+  createdAt     DateTime       @default(now())
+
+  @@index([jobId])
+  @@index([candidateId])
+  @@index([batchId])
+  @@index([matchId])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actor      String
+  action     String
+  entityType String
+  entityId   String
+  before     Json?
+  after      Json?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityId])
+  @@index([createdAt])
+}
+
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}

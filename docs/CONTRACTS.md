@@ -148,3 +148,49 @@ Job and SourcedCandidate with raw-SQL similarity; also store `embeddingJson Json
 Vitest; tests live in `apps/api/src/features/<name>/**/*.test.ts` (feature unit tests) and `apps/api/test/` (the 4
 required suites). All tests build context via `createTestContext()` from `src/core/container.ts`
 (memory mode, mock LLM, fixed clock).
+
+## 10. Scaffold notes (Phase 1) - binding for feature/web agents
+**Module system:** ESM everywhere (`"type": "module"`), TS `moduleResolution: "Bundler"`, extensionless relative
+imports, run with `tsx`. `@platform/shared` is consumed as TS source (its `exports` point at `src/index.ts`) - no build step.
+Commands: `npm run typecheck`, `npm test` (root, all workspaces), `npm test -w @platform/api`.
+
+**Deviations / additions vs. sections 1-9**
+- `MATCH_TRANSITIONS` additionally allows `SOURCED -> REJECTED` (hard-constraint fail) and `ACKNOWLEDGED -> REJECTED`.
+- Feature `*.test.ts` files may import `core/container` (`createTestContext`) and `apps/api/test/helpers.ts`; they still
+  must not import sibling features. Non-test feature code imports only `core/contracts` from core.
+- New env `DATA_DRIVER=prisma|memory` (defaults to prisma iff `DATABASE_URL` is set). Also `RUN_WORKERS`, `API_PORT`,
+  `API_HOST`, `CORS_ORIGINS`.
+- EventBus rides an internal queue named `domain-events` (`EVENTS_QUEUE`). Subscriber errors are logged, not
+  redelivered - subscribers should just enqueue work on their own queue with an `IDEMPOTENCY.*` jobId.
+- The BullMQ driver encodes `:` in jobIds as `__` (BullMQ forbids `:`); the memory driver keeps them as they are.
+- AgentRun has extra columns: `matchId, model, input, output, startedAt, finishedAt`.
+- `light-my-request` is pinned to 6.6.0 (the newer release needs `cookie@2`, which requires Node 22).
+
+**HTTP conventions**
+- `FeatureModule.registerRoutes(app)` gets a scope that already has the `/api` prefix, so declare `app.get('/jobs')`.
+- List endpoints return `{ items: T[] }`; single resources return the object itself.
+- Throw shared errors (`NotFoundError` 404, `ValidationError` 400 via `parseOrThrow`, `ConflictError` 409,
+  `InvalidTransitionError` 409, `GoneError` 410). Any `AppError` maps to `{ error: { code, message, details? } }`.
+  Empty JSON bodies parse to `{}`.
+
+**Platform cheat-sheet**
+- Repository choice: `byMode(ctx, { prisma: (db) => new PrismaXRepo(db), memory: (m) => new InMemoryXRepo(m, ctx.clock) })`
+  (from `core/contracts`). Memory rows are Prisma row types: fill every non-relation field (nullable -> `null`).
+- State: `StateMachine.fromTable('match', MATCH_TRANSITIONS).transition(from, to)` throws `InvalidTransitionError`.
+- Agents: `class X extends BaseAgent<I, O> { name; featureName; execute(input, exec) }` built from
+  `{ llm: ctx.llm, agentRuns: ctx.agentRuns, clock: ctx.clock }`. Use `exec.structured(defineTool({...zod}), { system,
+  messages })` for structured output; `exec.recordToolCall(...)` for non-LLM tools; `agent.run(input, { jobId,
+  candidateId, batchId, matchId })`.
+- Mock LLM: `ctx.llm` is a `MockLLMProvider` in mock mode. A feature registers its deterministic outputs during
+  `registerWorkers`/construction when `ctx.llm instanceof MockLLMProvider` and `!ctx.llm.hasToolHandler(name)`:
+  `ctx.llm.onTool('tool_name', ({ lastUserMessage, system, transcript }) => toolInput)`; text uses `onPrompt(regex, fn)` /
+  `onText(fn)`. Without a handler, a forced tool returns a schema-derived default.
+- Queues: `ctx.queue(QUEUES.X).add(name, data, { jobId: IDEMPOTENCY.x(...) })`, `.process(handler)` (once per queue),
+  `.repeat(name, data, { every, key })`. In tests, timers are off; fire cron with
+  `(ctx.queue.queues.get(name) as MemoryQueue).triggerRepeat(key)`.
+- Tests: `const { app, ctx, close } = await buildTestApp()` (from `apps/api/test/helpers.ts`; workers registered),
+  then `app.inject(...)`, then `await ctx.settle()` to drain all queues/events. `ctx.advanceTime(ms)` / `ctx.setNow()`.
+  The clock is fixed at `2026-12-11T09:00:00Z`. Agent runs and audit logs land in `ctx.memory.AgentRun` / `ctx.memory.AuditLog`.
+- Embeddings: `embed(text)` (1536-dim) + `cosineSimilarity`; store `embeddingJson`. In prisma mode, write the
+  `vector` column with `$executeRaw` and `toPgVector(vec)`.
+- PII: `new PIIRedactor().redact(text, { names: [fullName] })` / `.redactObject(obj, { names, dropKeys })`.
