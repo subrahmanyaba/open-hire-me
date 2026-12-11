@@ -148,15 +148,16 @@ describe('core platform', () => {
 
   it('memory queues expose repeatables for deterministic cron in tests', async () => {
     t = await buildTestApp();
-    const q = t.ctx.queue<{ n: number }>(QUEUES.SOURCING);
+    // Dedicated queue: feature queues (e.g. sourcing) already have their processors registered.
+    const q = t.ctx.queue<{ n: number }>('core-test-cron');
     const seen: string[] = [];
     q.process((job) => {
       seen.push(job.id);
     });
-    await q.repeat('sweep', { n: 1 }, { every: t.ctx.config.sourcingCronEveryMs, key: 'sourcing-cron' });
-    await (t.ctx.queue.queues.get(QUEUES.SOURCING) as MemoryQueue).triggerRepeat('sourcing-cron');
+    await q.repeat('sweep', { n: 1 }, { every: t.ctx.config.sourcingCronEveryMs, key: 'test-cron' });
+    await (t.ctx.queue.queues.get('core-test-cron') as MemoryQueue).triggerRepeat('test-cron');
     await t.ctx.settle();
-    expect(seen).toEqual(['repeat:sourcing-cron:1']);
+    expect(seen).toEqual(['repeat:test-cron:1']);
   });
 });
 

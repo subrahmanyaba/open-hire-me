@@ -1,17 +1,44 @@
-import type { FeatureModule } from '../../core/contracts';
+import { byMode, type FeatureContext, type FeatureModule } from '../../core/contracts';
+import { registerClientFeedbackMocks } from './agent/client-feedback-agent';
+import { registerClientFeedbackRoutes } from './api/routes';
+import { FEATURE_NAME } from './domain/types';
+import { ClientFeedbackService } from './report-service';
+import {
+  InMemoryClientFeedbackRepository,
+  PrismaClientFeedbackRepository,
+  type ClientFeedbackRepository,
+} from './repository/client-feedback-repository';
+import { registerClientFeedbackWorkers } from './workers/report-worker';
 
 /**
- * client-feedback feature - STUB created by the scaffold. The client-feedback feature agent replaces this file.
- * Keep the export name: core/container.ts imports `createClientFeedbackFeature`.
+ * client-feedback feature (Agent 6: ClientFeedbackAgent + HITL Gate 2).
+ * Consumes INTERVIEW_SCORED, publishes CLIENT_REPORT_DELIVERED, owns SCORED -> CLIENT_NOTIFIED -> HIRED | REJECTED.
  */
 export function createClientFeedbackFeature(): FeatureModule {
+  const services = new WeakMap<FeatureContext, ClientFeedbackService>();
+  const serviceFor = (ctx: FeatureContext) => {
+    let svc = services.get(ctx);
+    if (!svc) {
+      registerClientFeedbackMocks(ctx.llm);
+      const repo = byMode<ClientFeedbackRepository>(ctx, {
+        prisma: (db) => new PrismaClientFeedbackRepository(db),
+        memory: (m) => new InMemoryClientFeedbackRepository(m, ctx.clock),
+      });
+      svc = new ClientFeedbackService(repo, ctx);
+      services.set(ctx, svc);
+    }
+    return svc;
+  };
+
   return {
-    name: 'client-feedback',
-    async registerRoutes() {
-      // routes go here, relative to the /api prefix
+    name: FEATURE_NAME,
+    async registerRoutes(app, ctx) {
+      await registerClientFeedbackRoutes(app, serviceFor(ctx));
     },
-    async registerWorkers() {
-      // event subscriptions / queue processors / cron go here
+    async registerWorkers(ctx) {
+      registerClientFeedbackWorkers(ctx, serviceFor(ctx));
     },
   };
 }
+
+export { ClientFeedbackAgent, COMPOSE_CLIENT_BRIEF_TOOL } from './agent/client-feedback-agent';

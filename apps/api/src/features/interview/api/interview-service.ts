@@ -1,0 +1,386 @@
+/**
+ * Interview application service: token resolution, lazy session creation, start, answer turns, scoring,
+ * JobMatch transitions (SLOT_SELECTED -> INTERVIEW_IN_PROGRESS -> SCORED), INTERVIEW_SCORED event and audit.
+ *
+ * Consistency: every mutating call for a session runs under an in-process per-session lock, and session writes are
+ * compare-and-set (status/currentTurn), so double submits across API nodes are rejected with 409 instead of
+ * corrupting turns. Agent calls run BEFORE anything is persisted for a turn, so an LLM failure leaves the
+ * session untouched and the candidate can simply resend.
+ */
+import { ConflictError, NotFoundError, StateMachine } from '@platform/shared';
+import {
+  EVENTS,
+  MATCH_TRANSITIONS,
+  type FeatureContext,
+  type InterviewMessage,
+  type InterviewSession,
+  type MatchState,
+} from '../../../core/contracts';
+import type { LiveInterviewAgent } from '../agent/live-interview-agent';
+import { modalityAdapterFor } from '../agent/modality';
+import { analyzeAnswer, assessFeatures, detectIntegrityFlags, dedupeFlags } from '../domain/analysis';
+import { buildInterviewContext } from '../domain/context';
+import {
+  DEFAULT_MAX_TURNS,
+  zPlan,
+  type AnswerAssessment,
+  type AnswerFeatures,
+  type IntegrityFlag,
+  type InterviewPlan,
+  type SessionSignals,
+  type TopicKind,
+  type TurnIntent,
+  type TurnRecord,
+} from '../domain/types';
+import type { InterviewRepository } from '../repository/interview-repository';
+
+const matchMachine = StateMachine.fromTable<MatchState>('match', MATCH_TRANSITIONS);
+const ACTOR = 'LiveInterviewAgent';
+
+export interface InterviewView {
+  sessionId: string;
+  status: InterviewSession['status'];
+  matchState: string;
+  modality: string;
+  currentTurn: number;
+  maxTurns: number;
+  done: boolean;
+  startedAt: string | null;
+  completedAt: string | null;
+  job: { id: string; title: string; client: string };
+  slot: { id: string; startsAt: string; durationMinutes: number };
+  messages: Array<{ id: string; role: string; turn: number; content: string; createdAt: string }>;
+}
+
+export interface TurnResult {
+  sessionId: string;
+  reply: string;
+  done: boolean;
+  turn: number;
+  maxTurns: number;
+}
+
+interface MessageMeta {
+  intent?: TurnIntent;
+  topicId?: string | null;
+  kind?: TopicKind | null;
+  skill?: string | null;
+  difficulty?: number;
+  reason?: string;
+  latencyMs?: number | null;
+  features?: AnswerFeatures;
+  assessment?: AnswerAssessment;
+}
+
+const meta = (m: InterviewMessage): MessageMeta =>
+  m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata) ? (m.metadata as MessageMeta) : {};
+
+export function parseSignals(v: unknown): SessionSignals {
+  const o = (v && typeof v === 'object' ? v : {}) as Partial<SessionSignals>;
+  return {
+    integrityFlags: Array.isArray(o.integrityFlags) ? o.integrityFlags : [],
+    turnLog: Array.isArray(o.turnLog) ? o.turnLog : [],
+  };
+}
+
+/** Rebuilds question/answer records from persisted messages (CLOSE messages excluded). */
+export function buildHistory(messages: InterviewMessage[]): TurnRecord[] {
+  const records = new Map<number, TurnRecord>();
+  for (const m of messages) {
+    const md = meta(m);
+    if (m.role === 'INTERVIEWER' && md.intent !== 'CLOSE') {
+      records.set(m.turn, {
+        turn: m.turn,
+        topicId: md.topicId ?? null,
+        kind: md.kind ?? null,
+        skill: md.skill ?? null,
+        difficulty: md.difficulty ?? 1,
+        intent: md.intent ?? 'NEW_TOPIC',
+        question: m.content,
+        answer: null,
+        latencyMs: null,
+        features: null,
+        assessment: null,
+      });
+    } else if (m.role === 'CANDIDATE') {
+      const r = records.get(m.turn);
+      if (!r) continue;
+      r.answer = m.content;
+      r.latencyMs = md.latencyMs ?? null;
+      r.features = md.features ?? null;
+      r.assessment = md.assessment ?? null;
+    }
+  }
+  return [...records.values()].sort((a, b) => a.turn - b.turn);
+}
+
+export class InterviewService {
+  private readonly locks = new Map<string, Promise<unknown>>();
+
+  constructor(
+    private readonly repo: InterviewRepository,
+    private readonly agent: LiveInterviewAgent,
+    private readonly ctx: Pick<FeatureContext, 'eventBus' | 'audit' | 'clock'>,
+  ) {}
+
+  private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    const tail = run.catch(() => undefined);
+    this.locks.set(key, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    }
+  }
+
+  /** Resolves InterviewSlot by token and lazily creates the InterviewSession. */
+  async ensureSession(token: string): Promise<InterviewSession> {
+    const slot = await this.repo.findSlotByToken(token);
+    if (!slot || !slot.bookedMatchId) throw new NotFoundError('Interview', token);
+    const existing = (await this.repo.findSessionByToken(token)) ?? (await this.repo.findSessionByMatch(slot.bookedMatchId));
+    if (existing) return existing;
+    const match = await this.repo.findMatch(slot.bookedMatchId);
+    if (!match) throw new NotFoundError('Interview', token);
+    const session = await this.repo.createSession({
+      matchId: match.id,
+      slotId: slot.id,
+      interviewToken: token,
+      modality: 'CHAT',
+      maxTurns: DEFAULT_MAX_TURNS,
+    });
+    await this.ctx.audit.log({
+      actor: 'system',
+      action: 'INTERVIEW_SESSION_CREATED',
+      entityType: 'InterviewSession',
+      entityId: session.id,
+      after: { matchId: match.id, slotId: slot.id, status: session.status },
+    });
+    return session;
+  }
+
+  private async load(token: string) {
+    const session = await this.ensureSession(token);
+    const match = await this.repo.findMatch(session.matchId);
+    if (!match) throw new NotFoundError('JobMatch', session.matchId);
+    const job = await this.repo.findJob(match.jobId);
+    if (!job) throw new NotFoundError('Job', match.jobId);
+    const slot = await this.repo.findSlotByToken(token);
+    return { session, match, job, slot: slot! };
+  }
+
+  async getView(token: string): Promise<InterviewView> {
+    const { session, match, job, slot } = await this.load(token);
+    const messages = await this.repo.listMessages(session.id);
+    return {
+      sessionId: session.id,
+      status: session.status,
+      matchState: match.state,
+      modality: session.modality,
+      currentTurn: session.currentTurn,
+      maxTurns: session.maxTurns,
+      done: session.status === 'COMPLETED',
+      startedAt: session.startedAt?.toISOString() ?? null,
+      completedAt: session.completedAt?.toISOString() ?? null,
+      job: { id: job.id, title: job.title, client: job.client },
+      slot: { id: slot.id, startsAt: slot.startsAt.toISOString(), durationMinutes: slot.durationMinutes },
+      // Assessments stay server-side: the candidate only sees the conversation.
+      messages: messages.map((m) => ({ id: m.id, role: m.role, turn: m.turn, content: m.content, createdAt: m.createdAt.toISOString() })),
+    };
+  }
+
+  async start(token: string): Promise<TurnResult> {
+    const initial = await this.ensureSession(token);
+    return this.withLock(initial.id, async () => {
+      const { session, match, job } = await this.load(token);
+      if (session.status === 'COMPLETED' || session.status === 'ABANDONED') {
+        throw new ConflictError(`Interview is already ${session.status.toLowerCase()}`);
+      }
+      if (session.status === 'IN_PROGRESS') {
+        // Idempotent re-start (page refresh): return the outstanding question.
+        const msgs = await this.repo.listMessages(session.id);
+        const lastQ = [...msgs].reverse().find((m) => m.role === 'INTERVIEWER');
+        return { sessionId: session.id, reply: lastQ?.content ?? '', done: false, turn: session.currentTurn, maxTurns: session.maxTurns };
+      }
+      matchMachine.assert(match.state as MatchState, 'INTERVIEW_IN_PROGRESS');
+
+      const context = buildInterviewContext(job, match, session.id);
+      const { plan, opening } = await this.agent.start(context);
+
+      const moved = await this.repo.transitionMatch(match.id, 'SLOT_SELECTED', 'INTERVIEW_IN_PROGRESS');
+      if (!moved) throw new ConflictError('Match state changed concurrently; reload the interview');
+      const now = this.ctx.clock();
+      const signals: SessionSignals = { integrityFlags: [], turnLog: [] };
+      const updated = await this.repo.updateSession(
+        session.id,
+        { status: 'IN_PROGRESS', plan: { ...plan, context } as unknown as InterviewSession['plan'], maxTurns: plan.maxTurns, currentTurn: 1, startedAt: now, signals: signals as unknown as InterviewSession['signals'] },
+        { status: 'NOT_STARTED' },
+      );
+      if (!updated) throw new ConflictError('Interview was started concurrently');
+      const topic = plan.topics.find((t) => t.id === opening.decision.topicId) ?? null;
+      const rendered = await modalityAdapterFor(session.modality).renderOutgoing(opening.question);
+      await this.repo.addMessage({
+        sessionId: session.id,
+        role: 'INTERVIEWER',
+        turn: 1,
+        content: rendered.text,
+        metadata: { intent: 'OPEN', topicId: topic?.id ?? null, kind: topic?.kind ?? null, skill: topic?.skill ?? null, difficulty: opening.decision.difficulty, reason: opening.decision.reason },
+      });
+      await this.ctx.audit.log({
+        actor: ACTOR,
+        action: 'INTERVIEW_STARTED',
+        entityType: 'JobMatch',
+        entityId: match.id,
+        before: { state: 'SLOT_SELECTED' },
+        after: { state: 'INTERVIEW_IN_PROGRESS' },
+        metadata: { sessionId: session.id, maxTurns: plan.maxTurns, topics: plan.topics.map((t) => t.id) },
+      });
+      return { sessionId: session.id, reply: rendered.text, done: false, turn: 1, maxTurns: plan.maxTurns };
+    });
+  }
+
+  async answer(token: string, rawContent: unknown): Promise<TurnResult> {
+    const initial = await this.ensureSession(token);
+    return this.withLock(initial.id, async () => {
+      const { session, match, job } = await this.load(token);
+      if (session.status === 'COMPLETED' || session.status === 'ABANDONED') {
+        throw new ConflictError('Interview is already complete; no further messages are accepted');
+      }
+      if (session.status !== 'IN_PROGRESS') throw new ConflictError('Interview has not started yet - call /start first');
+
+      const adapter = modalityAdapterFor(session.modality);
+      const incoming = await adapter.normalizeIncoming(rawContent);
+      const plan = zPlan.parse(session.plan);
+      const storedContext = (session.plan as { context?: unknown } | null)?.context;
+      const context = storedContext ? (storedContext as ReturnType<typeof buildInterviewContext>) : buildInterviewContext(job, match, session.id);
+
+      const messages = await this.repo.listMessages(session.id);
+      const history = buildHistory(messages);
+      const turn = session.currentTurn;
+      const current = history.find((h) => h.turn === turn);
+      if (!current || current.answer !== null) throw new ConflictError('No open question for this turn');
+      const asked = [...messages].reverse().find((m) => m.role === 'INTERVIEWER' && m.turn === turn);
+      const latencyMs = adapter.supportsLatencyTracking && asked ? this.ctx.clock().getTime() - asked.createdAt.getTime() : null;
+
+      const planSkills = [...new Set([...context.mustHaveSkills, ...plan.topics.filter((t) => t.kind === 'TECHNICAL' || t.kind === 'GAP').map((t) => t.skill)])];
+      const features = analyzeAnswer(incoming.content, current.skill, planSkills);
+      const flags = detectIntegrityFlags(incoming.content, turn, latencyMs, history, features);
+      const deterministic = assessFeatures(features, planSkills, flags, incoming.content);
+      Object.assign(current, { answer: incoming.content, latencyMs, features, assessment: deterministic });
+
+      // 1. Agent work first (nothing persisted yet).
+      const next = await this.agent.nextTurn({ context, plan, history, deterministic });
+      const assessment = next.assessment ?? deterministic;
+      current.assessment = assessment;
+      const signals = parseSignals(session.signals);
+      const allFlags: IntegrityFlag[] = dedupeFlags([...signals.integrityFlags, ...assessment.integrityFlags]);
+      signals.integrityFlags = allFlags;
+      signals.turnLog.push({ turn, intent: current.intent, topicId: current.topicId, depth: assessment.depth, vague: assessment.vague });
+      const score = next.done ? await this.agent.score({ context, plan, history, integrityFlags: allFlags }) : null;
+
+      // 2. Persist.
+      await this.repo.addMessage({
+        sessionId: session.id,
+        role: 'CANDIDATE',
+        turn,
+        content: incoming.content,
+        metadata: { ...incoming.metadata, latencyMs, features, assessment },
+      });
+      const rendered = await adapter.renderOutgoing(next.question);
+      const topic = plan.topics.find((t) => t.id === next.decision.topicId) ?? null;
+      const replyTurn = next.done ? turn : turn + 1;
+      await this.repo.addMessage({
+        sessionId: session.id,
+        role: 'INTERVIEWER',
+        turn: replyTurn,
+        content: rendered.text,
+        metadata: {
+          intent: next.done ? 'CLOSE' : next.decision.intent,
+          topicId: topic?.id ?? null,
+          kind: topic?.kind ?? null,
+          skill: topic?.skill ?? null,
+          difficulty: next.decision.difficulty,
+          reason: next.decision.reason,
+        },
+      });
+
+      if (!score) {
+        const ok = await this.repo.updateSession(
+          session.id,
+          { currentTurn: replyTurn, signals: signals as unknown as InterviewSession['signals'] },
+          { status: 'IN_PROGRESS', currentTurn: turn },
+        );
+        if (!ok) throw new ConflictError('Concurrent answer detected for this turn');
+        return { sessionId: session.id, reply: rendered.text, done: false, turn: replyTurn, maxTurns: plan.maxTurns };
+      }
+
+      const completed = await this.repo.updateSession(
+        session.id,
+        {
+          status: 'COMPLETED',
+          completedAt: this.ctx.clock(),
+          signals: signals as unknown as InterviewSession['signals'],
+          caliberScore: score.caliberScore,
+          scoreBreakdown: score.breakdown as unknown as InterviewSession['scoreBreakdown'],
+          strengths: score.strengths,
+          redFlags: score.redFlags,
+          evidence: score.evidence as unknown as InterviewSession['evidence'],
+          summary: score.summary,
+        },
+        { status: 'IN_PROGRESS', currentTurn: turn },
+      );
+      if (!completed) throw new ConflictError('Interview was completed concurrently');
+
+      const moved = await this.repo.transitionMatch(match.id, 'INTERVIEW_IN_PROGRESS', 'SCORED');
+      await this.ctx.audit.log({
+        actor: ACTOR,
+        action: 'INTERVIEW_SCORED',
+        entityType: 'JobMatch',
+        entityId: match.id,
+        before: { state: 'INTERVIEW_IN_PROGRESS' },
+        after: { state: moved ? 'SCORED' : match.state, caliberScore: score.caliberScore },
+        metadata: {
+          sessionId: session.id,
+          turns: turn,
+          breakdown: score.breakdown,
+          integrityFlags: score.integrityFlags.length,
+          ...(moved ? {} : { warning: `match was not INTERVIEW_IN_PROGRESS; state transition skipped` }),
+        },
+      });
+      // Ordering contract (client-feedback burns its report:{matchId} key if the match is not SCORED yet):
+      // session score persisted -> JobMatch SCORED -> only then publish INTERVIEW_SCORED.
+      const scoredMatch = moved ? true : (await this.repo.findMatch(match.id))?.state === 'SCORED';
+      if (scoredMatch) {
+        await this.ctx.eventBus.publish(
+          EVENTS.INTERVIEW_SCORED,
+          { matchId: match.id, sessionId: session.id },
+          { idempotencyKey: `interview-scored:${session.id}` },
+        );
+      }
+      return { sessionId: session.id, reply: rendered.text, done: true, turn, maxTurns: plan.maxTurns };
+    });
+  }
+
+  async getScore(sessionId: string) {
+    const session = await this.repo.findSessionById(sessionId);
+    if (!session) throw new NotFoundError('InterviewSession', sessionId);
+    if (session.caliberScore === null) throw new ConflictError('Interview has not been scored yet');
+    const messages = await this.repo.listMessages(session.id);
+    return {
+      sessionId: session.id,
+      matchId: session.matchId,
+      status: session.status,
+      caliberScore: session.caliberScore,
+      breakdown: session.scoreBreakdown,
+      strengths: session.strengths,
+      redFlags: session.redFlags,
+      evidence: session.evidence ?? [],
+      summary: session.summary,
+      integrityFlags: parseSignals(session.signals).integrityFlags,
+      turns: session.currentTurn,
+      completedAt: session.completedAt?.toISOString() ?? null,
+      transcript: messages.map((m) => ({ role: m.role, turn: m.turn, content: m.content, metadata: m.role === 'SYSTEM' ? null : m.metadata })),
+    };
+  }
+}
