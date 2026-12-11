@@ -1,0 +1,107 @@
+'use client';
+
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { FileBarChart, ShieldCheck } from 'lucide-react';
+import { Card, CardContent } from '@/components/ui/card';
+import { StatusBadge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { EmptyState, PageHeader, QueryState } from '@/components/states';
+import { useHitlSettings, useJobs, useReports, useSetHitl } from '@/lib/queries';
+import { fmtRelative, shortId, toPct } from '@/lib/utils';
+
+export default function ReportsPage() {
+  const reports = useReports();
+  const jobs = useJobs();
+  const router = useRouter();
+  const jobTitle = (id: string) => jobs.data?.find((j) => j.id === id)?.title ?? `…${shortId(id)}`;
+
+  return (
+    <>
+      <PageHeader title="Client Feedback Reports" description="Executive briefs synthesized by the ClientFeedbackAgent after each scored interview." />
+      <HitlGateCard />
+      <QueryState query={reports} rows={5}>
+        {(items) =>
+          items.length === 0 ? (
+            <EmptyState icon={FileBarChart} title="No reports yet" description="Reports are generated automatically when the LiveInterviewAgent finishes scoring an interview." />
+          ) : (
+            <Card>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Candidate</TableHead>
+                    <TableHead>Job</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Recommendation</TableHead>
+                    <TableHead className="text-right">Caliber</TableHead>
+                    <TableHead className="hidden text-right sm:table-cell">Match</TableHead>
+                    <TableHead>Decision</TableHead>
+                    <TableHead className="hidden text-right md:table-cell">Created</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {items.map((r) => {
+                    const cal = toPct(r.caliberScore ?? r.brief?.caliberScore);
+                    const mat = toPct(r.matchScore ?? r.brief?.matchScore);
+                    return (
+                      <TableRow key={r.id} className="cursor-pointer" onClick={() => router.push(`/reports/${r.id}`)}>
+                        <TableCell>
+                          <Link href={`/reports/${r.id}`} className="font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                            {r.candidate?.fullName ?? r.brief?.headline ?? `Candidate #${shortId(r.candidateId).toUpperCase()}`}
+                          </Link>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{r.job?.title ?? jobTitle(r.jobId)}</TableCell>
+                        <TableCell>
+                          <StatusBadge value={r.status} />
+                        </TableCell>
+                        <TableCell>{r.recommendation ? <StatusBadge value={r.recommendation} /> : '—'}</TableCell>
+                        <TableCell className="tabular text-right font-semibold">{cal == null ? '—' : Math.round(cal)}</TableCell>
+                        <TableCell className="tabular hidden text-right sm:table-cell">{mat == null ? '—' : Math.round(mat)}</TableCell>
+                        <TableCell>{r.decision ? <StatusBadge value={r.decision} /> : <span className="text-muted-foreground">—</span>}</TableCell>
+                        <TableCell className="hidden text-right text-muted-foreground md:table-cell">{fmtRelative(r.createdAt)}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          )
+        }
+      </QueryState>
+    </>
+  );
+}
+
+function HitlGateCard() {
+  const settings = useHitlSettings();
+  const set = useSetHitl();
+  const enabled = settings.data?.gate2Enabled ?? false;
+  return (
+    <Card className="mb-6">
+      <CardContent className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+          <ShieldCheck className="h-5 w-5" />
+        </div>
+        <div className="flex-1">
+          <Label htmlFor="hitl-gate2" className="text-base font-semibold">
+            HITL Gate 2 — recruiter sign-off
+          </Label>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {enabled
+              ? 'On: every client brief waits in Pending sign-off until a recruiter approves it.'
+              : 'Off: briefs are delivered to the client portal as soon as they are generated.'}
+          </p>
+          {settings.error ? <p className="mt-1 text-xs text-destructive">Could not load setting.</p> : null}
+        </div>
+        {settings.isLoading ? (
+          <Skeleton className="h-5 w-9 rounded-full" />
+        ) : (
+          <Switch id="hitl-gate2" checked={enabled} disabled={set.isPending || !!settings.error} onCheckedChange={(v) => set.mutate(v)} />
+        )}
+      </CardContent>
+    </Card>
+  );
+}
