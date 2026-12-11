@@ -194,3 +194,41 @@ Commands: `npm run typecheck`, `npm test` (root, all workspaces), `npm test -w @
 - Embeddings: `embed(text)` (1536-dim) + `cosineSimilarity`; store `embeddingJson`. In prisma mode, write the
   `vector` column with `$executeRaw` and `toPgVector(vec)`.
 - PII: `new PIIRedactor().redact(text, { names: [fullName] })` / `.redactObject(obj, { names, dropKeys })`.
+
+## 11. Integration notes (Phase 3) - as built
+**Ownership exceptions / extra routes**
+- sourcing writes `Job.lastSourcedAt` when a batch finishes (the only Job column not owned by onboarding).
+- onboarding adds `POST /jobs/:id/onboard` (retry decomposition for a DRAFT job). `POST /jobs` runs the
+  OnboardingAgent synchronously and returns the job with `onboardingError` (job stays DRAFT on LLM failure).
+- client-feedback `GET /reports/:id`, `POST /reports/:id/signoff` and `POST /reports/:id/decision` accept a
+  **reportId or a matchId**. `GET /reports/:id` embeds `auditTrail: {kind: AGENT_RUN|HITL_DECISION|AUDIT, at, actor,
+  action, detail, refId}[]` (oldest first) and `brief` (ClientBrief v1). `recommendation` is
+  `ADVANCE_TO_FINAL | HOLD | DO_NOT_ADVANCE`.
+
+**Views**
+- Match views (`GET /matches`, `/matches/:id`) are **blind**: no name/email/phone/links. They carry `jobTitle`,
+  `rubricScores[]`, `hardConstraints[]`, `evidence[]`, `fairnessNotes`, `redactedProfile`, `candidate{headline,
+  yearsExperience, skills}`, `gaps[]` (labelled, e.g. `"Missing must-have: NLP"`).
+- `GET /interview/:token` is flat: `{sessionId, status, matchState, modality, currentTurn, maxTurns, done, job, slot,
+  messages[]}`. `maxTurns` (6-8) is fixed when the session is created; start/messages return `{sessionId, reply, done,
+  turn, maxTurns}`.
+- `GET /schedule/:token` -> `{token, threadId, matchState, job{id,title,client}, candidateFirstName, expiresAt,
+  slots[{id,startsAt,durationMinutes,label}], booked: null | {...slot, interviewToken, interviewUrl}}`; booking ->
+  `{matchState, slot, interviewToken, interviewUrl}`. 404 unknown token, 410 expired, 409 already booked.
+- `GET /inbox` items are summaries (`lastMessage`, `unreadCount`, `state`); `GET /outreach/threads/:id` has `messages[]`,
+  `scheduleToken`, `bookedSlot`. Reply / simulate-reply return `201 {message}`.
+
+**Score scales (explicit - no consumer may guess)**
+| Value | Scale |
+|---|---|
+| `JobMatch.overallScore`, `ClientReport.matchScore` (rounded) | 0..100 |
+| `JobMatch.vectorSimilarity` | cosine, -1..1 |
+| matching rubric criterion `score` | 0..5 |
+| `InterviewSession.caliberScore` + dimensions, `ClientReport.caliberScore` | 0..100 |
+| intent / provenance confidences | 0..1 |
+
+**Config / seed**
+- `AppConfig.sourcingLiveWeb {enabled, endpoint, apiKey}` from `SOURCING_LIVE_WEB_ENABLED/_ENDPOINT/_API_KEY`.
+- `src/core/seed/seed-platform.ts` `seedPlatform(app, ctx)` seeds through the public API + events (no feature imports).
+  `npm run seed` (Postgres, in-process memory queues, idempotent) and memory-mode boot (`SEED_ON_BOOT`, default true
+  when `DATA_DRIVER=memory`) both use it.
