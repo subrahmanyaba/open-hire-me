@@ -35,6 +35,8 @@ describe('LiveInterviewAgent: adaptive multi-turn interview + calibrated caliber
     const s = await runInterview(t, strong.interviewToken, await strongScriptFor(t, strongMatch!.id));
     const w = await runInterview(t, weak.interviewToken, weakAnswerScript());
 
+    expect(s.maxTurns).toBe(view.maxTurns); // the budget shown before the start is the one used
+
     for (const r of [s, w]) {
       expect(r.answers).toBe(r.maxTurns);
       expect(r.answers).toBeGreaterThanOrEqual(6);

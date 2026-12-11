@@ -20,6 +20,7 @@ import type { LiveInterviewAgent } from '../agent/live-interview-agent';
 import { modalityAdapterFor } from '../agent/modality';
 import { analyzeAnswer, assessFeatures, detectIntegrityFlags, dedupeFlags } from '../domain/analysis';
 import { buildInterviewContext } from '../domain/context';
+import { buildInterviewPlan } from '../domain/planner';
 import {
   DEFAULT_MAX_TURNS,
   zPlan,
@@ -143,12 +144,16 @@ export class InterviewService {
     if (existing) return existing;
     const match = await this.repo.findMatch(slot.bookedMatchId);
     if (!match) throw new NotFoundError('Interview', token);
+    // The turn budget (6-8) is fixed explicitly when the session is created - from the JD's must-haves and the
+    // matcher's gaps - so the candidate sees the same "x / N" before and after the interview starts.
+    const job = await this.repo.findJob(match.jobId);
+    const maxTurns = job ? buildInterviewPlan(buildInterviewContext(job, match, 'pending')).maxTurns : DEFAULT_MAX_TURNS;
     const session = await this.repo.createSession({
       matchId: match.id,
       slotId: slot.id,
       interviewToken: token,
       modality: 'CHAT',
-      maxTurns: DEFAULT_MAX_TURNS,
+      maxTurns,
     });
     await this.ctx.audit.log({
       actor: 'system',
@@ -206,7 +211,9 @@ export class InterviewService {
       matchMachine.assert(match.state as MatchState, 'INTERVIEW_IN_PROGRESS');
 
       const context = buildInterviewContext(job, match, session.id);
-      const { plan, opening } = await this.agent.start(context);
+      const started = await this.agent.start(context);
+      const plan: InterviewPlan = { ...started.plan, maxTurns: session.maxTurns };
+      const opening = started.opening;
 
       const moved = await this.repo.transitionMatch(match.id, 'SLOT_SELECTED', 'INTERVIEW_IN_PROGRESS');
       if (!moved) throw new ConflictError('Match state changed concurrently; reload the interview');
