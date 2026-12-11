@@ -140,6 +140,18 @@ describe('architecture boundaries', () => {
     expect(violations, report).toEqual([]);
   });
 
+  it('the web app talks to the API over HTTP only (no imports of apps/api source)', () => {
+    const webRoot = join(REPO_ROOT, 'apps', 'web');
+    const webFiles = ['app', 'components', 'lib'].flatMap((d) => walk(join(webRoot, d))).map((path) => ({ path, content: readFileSync(path, 'utf8') }));
+    expect(webFiles.length).toBeGreaterThan(5);
+    const offenders = webFiles.flatMap((f) =>
+      extractImports(f.content)
+        .filter((spec) => /^@platform\/api/.test(spec) || (spec.startsWith('.') && toPosix(resolve(dirname(f.path), spec)).includes('/apps/api/')))
+        .map((spec) => `${relative(REPO_ROOT, f.path)} -> ${spec}`),
+    );
+    expect(offenders).toEqual([]);
+  });
+
   it('shared package has no domain vocabulary in its source', () => {
     const domainWords = /\b(candidate|recruiter|outreach|interview|sourcing|JobMatch)\b/i;
     const offenders = sharedFiles.filter((f) => !f.path.endsWith('.test.ts') && domainWords.test(f.content));
