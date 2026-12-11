@@ -182,13 +182,21 @@ export function strArray(v: Json): string[] {
     .filter((s) => s.trim() !== '');
 }
 
-/** Normalises a score to 0..100 (accepts 0..1, 0..10 and 0..100 scales). */
+/**
+ * Score scales are explicit platform-wide (no guessing - a real 2/100 must never become 20/100):
+ *   JobMatch.overallScore 0..100, InterviewSession.caliberScore + dimensions 0..100, matching rubric scores 0..5.
+ */
+export const RUBRIC_MAX = 5;
+
+/** A 0..100 score, clamped and rounded. */
 export function to100(v: number | null): number | null {
-  if (v === null) return null;
-  let n = v;
-  if (n > 0 && n <= 1) n *= 100;
-  else if (n > 1 && n <= 10) n *= 10;
-  return Math.round(Math.max(0, Math.min(100, n)));
+  if (v === null || !Number.isFinite(v)) return null;
+  return Math.round(Math.max(0, Math.min(100, v)));
+}
+
+/** A matching rubric score (0..RUBRIC_MAX) expressed on the 0..100 scale. */
+export function rubricTo100(v: number | null): number | null {
+  return v === null ? null : to100((v / RUBRIC_MAX) * 100);
 }
 
 /** JobMatch.scores: `{ rubric: [...] }` | `[...]` | `{ key: number }`. */

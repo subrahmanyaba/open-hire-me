@@ -194,11 +194,26 @@ export class LiveWebSourceAdapter implements RecruitmentSourceAdapter {
   }
 }
 
-/** Default adapter set; the live hook joins only when explicitly enabled via env. */
-export function createDefaultSourceAdapters(env: Record<string, string | undefined> = process.env): RecruitmentSourceAdapter[] {
+export interface LiveWebConfig {
+  enabled: boolean;
+  endpoint?: string;
+  apiKey?: string;
+}
+
+/** Reads SOURCING_LIVE_WEB_ENABLED / _ENDPOINT / _API_KEY (fallback when no AppConfig is at hand). */
+export function liveWebConfigFromEnv(env: Record<string, string | undefined> = process.env): LiveWebConfig {
+  return {
+    enabled: /^(1|true|yes)$/i.test(env.SOURCING_LIVE_WEB_ENABLED ?? ''),
+    endpoint: env.SOURCING_LIVE_WEB_ENDPOINT || undefined,
+    apiKey: env.SOURCING_LIVE_WEB_API_KEY || undefined,
+  };
+}
+
+/** Default adapter set; the live hook joins only when explicitly enabled (AppConfig.sourcingLiveWeb). */
+export function createDefaultSourceAdapters(live: LiveWebConfig = liveWebConfigFromEnv()): RecruitmentSourceAdapter[] {
   const adapters: RecruitmentSourceAdapter[] = [new LinkedInSimulatorAdapter(), new GitHubSimulatorAdapter(), new OpenWebSimulatorAdapter()];
-  if (/^(1|true|yes)$/i.test(env.SOURCING_LIVE_WEB_ENABLED ?? '')) {
-    adapters.push(new LiveWebSourceAdapter({ endpoint: env.SOURCING_LIVE_WEB_ENDPOINT, apiKey: env.SOURCING_LIVE_WEB_API_KEY }));
+  if (live.enabled) {
+    adapters.push(new LiveWebSourceAdapter({ endpoint: live.endpoint, apiKey: live.apiKey }));
   }
   return adapters;
 }

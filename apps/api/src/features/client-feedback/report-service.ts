@@ -33,6 +33,7 @@ import {
   readSessionEvidence,
   str,
   strArray,
+  rubricTo100,
   to100,
   type AuditTrailEntry,
   type CaliberSnapshotDTO,
@@ -143,7 +144,7 @@ export class ClientFeedbackService {
       state: match.state,
       verdict: match.verdict ?? null,
       overallScore: to100(num(match.overallScore)),
-      rubric: readRubric(match.scores).map((r) => ({ ...r, score: to100(r.score) })),
+      rubric: readRubric(match.scores).map((r) => ({ ...r, score: rubricTo100(r.score) })),
       evidence: readMatchEvidence(match.evidence),
       gaps: strArray(match.gaps),
     };

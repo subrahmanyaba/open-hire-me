@@ -66,8 +66,9 @@ function seed(m: MemoryStore, opts: { matchState?: JobMatch['state']; caliber?: 
     vectorSimilarity: 0.81,
     scores: {
       rubric: [
-        { key: 'core_skills', label: 'Core skills', score: 90, weight: 0.5, rationale: 'TypeScript + Kafka' },
-        { key: 'seniority', label: 'Seniority', score: 0.78, weight: 0.3, rationale: '8 years' },
+        // MatchingAgent rubric scores are 0..5
+        { key: 'core_skills', label: 'Core skills', score: 4.5, weight: 0.5, rationale: 'TypeScript + Kafka' },
+        { key: 'seniority', label: 'Seniority', score: 3.9, weight: 0.3, rationale: '8 years' },
       ],
       hardConstraints: [],
     },
@@ -97,7 +98,7 @@ function seed(m: MemoryStore, opts: { matchState?: JobMatch['state']; caliber?: 
     plan: null,
     signals: null,
     caliberScore: opts.caliber ?? 82,
-    scoreBreakdown: { technicalDepth: 86, problemSolving: 80, communication: { score: 84 }, roleFit: 0.76 },
+    scoreBreakdown: { technicalDepth: 86, problemSolving: 80, communication: { score: 84 }, roleFit: 76 } /* interview dimensions are 0..100 */,
     strengths: ['Deep event-sourcing experience', 'Clear trade-off reasoning'],
     redFlags: opts.redFlags ?? ['No production Kubernetes operator experience'],
     evidence: [

@@ -231,6 +231,10 @@ export interface AppConfig {
   sourcingBatchThreshold: number;
   scheduleLinkTtlHours: number;
   hitlGate2Enabled: boolean;
+  /** Optional live web/API sourcing backend (sourcing's LiveWebSourceAdapter). */
+  sourcingLiveWeb: { enabled: boolean; endpoint?: string; apiKey?: string };
+  /** Run the demo seed when the API boots (defaults to true in memory mode). */
+  seedOnBoot: boolean;
   webBaseUrl: string;
   corsOrigins: string[];
 }

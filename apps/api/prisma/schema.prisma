@@ -364,11 +364,12 @@ model ClientReport {
   candidateId    String
   sessionId      String?
   status         ClientReportStatus @default(DRAFT)
-  /// Executive brief: { headline, summary, matchScore, caliberScore, highlights[], risks[], recommendation, transcriptHighlights[] }
+  /// Executive brief (client-feedback ClientBrief v1): { headline, executiveSummary, candidate, job, matchAssessment,
+  /// interviewAssessment, topStrengths[], risks[], transcriptHighlights[], recommendation{action,rationale,...}, auditTrail[] }
   brief          Json
   matchScore     Float?
   caliberScore   Float?
-  /// STRONG_HIRE | HIRE | LEAN_NO | NO_HIRE
+  /// ADVANCE_TO_FINAL | HOLD | DO_NOT_ADVANCE
   recommendation String?
   signedOffBy    String?
   signedOffAt    DateTime?

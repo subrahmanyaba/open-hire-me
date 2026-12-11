@@ -65,12 +65,10 @@ function toNumber(v: unknown): number | null {
   return null;
 }
 
-/** Normalizes a rubric score of unknown scale (0-1, 0-5, 0-10, 0-100) to 0..1. */
+/** MatchingAgent scores each rubric criterion on an explicit 0..5 scale; normalized here to 0..1. */
+const RUBRIC_MAX = 5;
 function normalizeScore(score: number): number {
-  if (score <= 1) return score;
-  if (score <= 5) return score / 5;
-  if (score <= 10) return score / 10;
-  return score / 100;
+  return Math.max(0, Math.min(1, score / RUBRIC_MAX));
 }
 
 /** Rubric criteria scored < 0.6, or any criterion/evidence explicitly tagged BORDERLINE/GAP/MISSING/WEAK. */
@@ -134,9 +132,19 @@ export function buildInterviewContext(job: JobLike, match: MatchLike, sessionId:
     minYears,
     mustHaveSkills: mustHave.slice(0, 8),
     niceToHaveSkills: niceToHave.slice(0, 8),
-    gaps: toStringList(match.gaps ?? []).slice(0, 6),
+    gaps: dedupe(toStringList(match.gaps ?? []).map(gapSkill).filter(Boolean)).slice(0, 6),
     borderlineCriteria: extractBorderline(match.scores, match.evidence).slice(0, 6),
     matchVerdict: match.verdict,
     matchScore: match.overallScore,
   };
 }
+
+/**
+ * MatchingAgent persists gaps as labelled phrases ("Missing must-have: NLP", "Nice-to-have not evidenced: Kafka").
+ * The interview plans topics per skill, so strip the label and keep the skill/area itself.
+ */
+export function gapSkill(gap: string): string {
+  const m = /^\s*(?:missing must-have|nice-to-have not evidenced|missing|gap|weak|unverified)[^:]{0,30}:\s*(.+)$/i.exec(gap);
+  return (m ? m[1]! : gap).trim();
+}
+

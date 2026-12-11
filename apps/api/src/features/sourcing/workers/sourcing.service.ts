@@ -49,7 +49,7 @@ export class SourcingService {
     opts: { repo?: SourcingRepository; adapters?: RecruitmentSourceAdapter[] } = {},
   ) {
     this.repo = opts.repo ?? createSourcingRepository(ctx);
-    this.adapters = opts.adapters ?? createDefaultSourceAdapters();
+    this.adapters = opts.adapters ?? createDefaultSourceAdapters(ctx.config.sourcingLiveWeb);
     registerSourcingMocks(ctx.llm);
   }
 

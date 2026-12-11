@@ -21,7 +21,7 @@ export function createClientFeedbackFeature(): FeatureModule {
     if (!svc) {
       registerClientFeedbackMocks(ctx.llm);
       const repo = byMode<ClientFeedbackRepository>(ctx, {
-        prisma: (db) => new PrismaClientFeedbackRepository(db),
+        prisma: (db) => new PrismaClientFeedbackRepository(db, ctx.clock),
         memory: (m) => new InMemoryClientFeedbackRepository(m, ctx.clock),
       });
       svc = new ClientFeedbackService(repo, ctx);

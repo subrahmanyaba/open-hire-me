@@ -31,6 +31,10 @@ const EnvSchema = z.object({
   SOURCING_BATCH_THRESHOLD: z.coerce.number().int().positive().default(3),
   SCHEDULE_LINK_TTL_HOURS: z.coerce.number().positive().default(72),
   HITL_GATE2_ENABLED: zBooleanish.default(true),
+  SOURCING_LIVE_WEB_ENABLED: zBooleanish.default(false),
+  SOURCING_LIVE_WEB_ENDPOINT: z.string().url().optional(),
+  SOURCING_LIVE_WEB_API_KEY: z.string().optional(),
+  SEED_ON_BOOT: zBooleanish.optional(),
   WEB_BASE_URL: z.string().default('http://localhost:3000'),
   CORS_ORIGINS: csv,
 });
@@ -60,6 +64,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     sourcingBatchThreshold: e.SOURCING_BATCH_THRESHOLD,
     scheduleLinkTtlHours: e.SCHEDULE_LINK_TTL_HOURS,
     hitlGate2Enabled: e.HITL_GATE2_ENABLED,
+    sourcingLiveWeb: {
+      enabled: e.SOURCING_LIVE_WEB_ENABLED,
+      endpoint: e.SOURCING_LIVE_WEB_ENDPOINT,
+      apiKey: e.SOURCING_LIVE_WEB_API_KEY,
+    },
+    // Memory mode starts empty on every boot, so it auto-seeds the demo unless SEED_ON_BOOT=false.
+    seedOnBoot: e.SEED_ON_BOOT ?? dataDriver === 'memory',
     webBaseUrl: e.WEB_BASE_URL.replace(/\/$/, ''),
     corsOrigins,
   };
@@ -73,6 +84,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     queueDriver: 'memory',
     mockLlm: true,
     runWorkers: true,
+    seedOnBoot: false,
     ...overrides,
   };
 }

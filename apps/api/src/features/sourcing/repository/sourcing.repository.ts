@@ -242,7 +242,10 @@ export class InMemorySourcingRepository implements SourcingRepository {
 const input = (v: unknown) => (v === undefined || v === null ? Prisma.DbNull : (json(v) as Prisma.InputJsonValue));
 
 export class PrismaSourcingRepository implements SourcingRepository {
-  constructor(private readonly db: PrismaClient) {}
+  constructor(
+    private readonly db: PrismaClient,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
 
   listActiveJobs(): Promise<Job[]> {
     return this.db.job.findMany({ where: { state: 'ACTIVE_SOURCING' }, orderBy: { createdAt: 'asc' } });
@@ -317,7 +320,7 @@ export class PrismaSourcingRepository implements SourcingRepository {
         provenance: json(patch.provenance) as Prisma.InputJsonValue,
         rawProfile: json(patch.rawProfile) as Prisma.InputJsonValue,
         skills: patch.skills,
-        lastSeenAt: new Date(),
+        lastSeenAt: this.clock(),
       },
     });
   }
@@ -350,7 +353,7 @@ export class PrismaSourcingRepository implements SourcingRepository {
 
 export function createSourcingRepository(ctx: Pick<FeatureContext, 'mode' | 'db' | 'memory' | 'clock'>): SourcingRepository {
   return byMode<SourcingRepository>(ctx, {
-    prisma: (db) => new PrismaSourcingRepository(db),
+    prisma: (db) => new PrismaSourcingRepository(db, ctx.clock),
     memory: (m) => new InMemorySourcingRepository(m, ctx.clock),
   });
 }

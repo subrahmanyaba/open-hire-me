@@ -7,7 +7,7 @@ import { registerOutreachWorkers } from './workers/outreach-workers';
 
 export function createOutreachRepository(ctx: FeatureContext): OutreachRepository {
   return byMode<OutreachRepository>(ctx, {
-    prisma: (db) => new PrismaOutreachRepository(db),
+    prisma: (db) => new PrismaOutreachRepository(db, ctx.clock),
     memory: (m) => new InMemoryOutreachRepository(m, ctx.clock),
   });
 }

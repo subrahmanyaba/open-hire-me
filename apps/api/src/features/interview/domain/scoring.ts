@@ -12,7 +12,9 @@
  *  3. a dimension > 60 with no verified evidence is capped at 60 (no unsupported high scores);
  *  4. the integrity penalty above, with deterministic flags always included (the model cannot drop them).
  *
- * `heuristicScore` is the deterministic scorer used by the mock LLM handler.
+ * `heuristicScore` is the deterministic scorer used by the mock LLM handler. Its raw feature scores saturate at 100
+ * for well-structured, quantified answers, so it maps every dimension onto 0..HEURISTIC_CEILING: a keyword/structure
+ * heuristic cannot justify a perfect score, so an excellent scripted candidate lands around 85-92, not 100.
  */
 import { dedupeFlags, mentionsSkill, normalize } from './analysis';
 import {
@@ -32,6 +34,10 @@ import {
 } from './types';
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** Top of the heuristic (mock) scorer's scale - see the header comment. */
+export const HEURISTIC_CEILING = 92;
+const calibrateHeuristic = (v: number) => Math.round((clamp(v, 0, 100) * HEURISTIC_CEILING) / 100);
 const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 
 export interface ScoringInput {
@@ -116,10 +122,10 @@ export function heuristicScore(input: ScoringInput): RawScore {
 
   return {
     dimensions: {
-      technicalDepth: Math.round(technicalDepth),
-      problemSolving: Math.round(problemSolving),
-      communication: Math.round(communication),
-      roleFit: Math.round(roleFit),
+      technicalDepth: calibrateHeuristic(technicalDepth),
+      problemSolving: calibrateHeuristic(problemSolving),
+      communication: calibrateHeuristic(communication),
+      roleFit: calibrateHeuristic(roleFit),
     },
     strengths,
     redFlags,

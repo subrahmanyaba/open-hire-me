@@ -195,7 +195,10 @@ export class InMemoryClientFeedbackRepository implements ClientFeedbackRepositor
 const asJson = (v: unknown) => JSON.parse(JSON.stringify(v ?? null)) as Prisma.InputJsonValue;
 
 export class PrismaClientFeedbackRepository implements ClientFeedbackRepository {
-  constructor(private readonly db: PrismaClient) {}
+  constructor(
+    private readonly db: PrismaClient,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
 
   getJob(jobId: string) {
     return this.db.job.findUnique({ where: { id: jobId } });
@@ -267,7 +270,7 @@ export class PrismaClientFeedbackRepository implements ClientFeedbackRepository 
   async transitionMatch(matchId: string, from: MatchState, to: MatchState) {
     const res = await this.db.jobMatch.updateMany({
       where: { id: matchId, state: from },
-      data: { state: to, stateChangedAt: new Date() },
+      data: { state: to, stateChangedAt: this.clock() },
     });
     if (res.count === 0) throw new ConflictError(`JobMatch '${matchId}' is no longer ${from}`);
     return this.db.jobMatch.findUniqueOrThrow({ where: { id: matchId } });

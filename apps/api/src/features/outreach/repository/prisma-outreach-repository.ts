@@ -8,7 +8,10 @@ const toJson = (v: Record<string, unknown> | null | undefined) =>
   v === undefined ? undefined : v === null ? Prisma.DbNull : (JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue);
 
 export class PrismaOutreachRepository implements OutreachRepository {
-  constructor(private readonly db: PrismaClient) {}
+  constructor(
+    private readonly db: PrismaClient,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
 
   getMatch(id: string) {
     return this.db.jobMatch.findUnique({ where: { id } });
@@ -21,7 +24,7 @@ export class PrismaOutreachRepository implements OutreachRepository {
   }
 
   async transitionMatch(id: string, from: MatchState, to: MatchState) {
-    const res = await this.db.jobMatch.updateMany({ where: { id, state: from }, data: { state: to, stateChangedAt: new Date() } });
+    const res = await this.db.jobMatch.updateMany({ where: { id, state: from }, data: { state: to, stateChangedAt: this.clock() } });
     return res.count === 1;
   }
 
