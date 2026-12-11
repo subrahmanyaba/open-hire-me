@@ -1,0 +1,11 @@
+# Keep host artifacts out of the build context: host node_modules contain platform-specific
+# binaries (e.g. Windows Prisma engines / Next SWC) that would shadow the container's npm ci.
+**/node_modules
+**/.next
+**/dist
+**/coverage
+**/*.tsbuildinfo
+**/*.log
+.env
+**/.env
+.git

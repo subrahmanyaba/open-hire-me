@@ -20,7 +20,8 @@
     "lint": "npm run lint --workspaces --if-present",
     "seed": "npm run seed -w @platform/api",
     "prisma:generate": "npm run prisma:generate -w @platform/api",
-    "db:push": "npm run db:push -w @platform/api"
+    "db:push": "npm run db:push -w @platform/api",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
