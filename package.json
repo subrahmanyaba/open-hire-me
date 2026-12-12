@@ -43,7 +43,7 @@
     "tsx": "^4.20.6",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.75.0",
-    "vitest": "^3.2.4"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "light-my-request": "6.6.0"
