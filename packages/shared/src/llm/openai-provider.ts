@@ -6,6 +6,10 @@ export interface OpenAIProviderOptions {
   model?: string;
   defaultMaxTokens?: number;
   baseURL?: string;
+  /** SDK-level retries; LLMGateway constructs providers with 0 because it owns retries. */
+  maxRetries?: number;
+  /** SDK-level request timeout (ms). */
+  timeoutMs?: number;
   client?: OpenAI;
 }
 
@@ -18,7 +22,14 @@ export class OpenAIProvider implements LLMProvider {
 
   constructor(options: OpenAIProviderOptions) {
     this.model = options.model ?? 'gpt-4o-mini';
-    this.client = options.client ?? new OpenAI({ apiKey: options.apiKey, baseURL: options.baseURL });
+    this.client =
+      options.client ??
+      new OpenAI({
+        apiKey: options.apiKey,
+        baseURL: options.baseURL,
+        ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+        ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
+      });
     this.defaultMaxTokens = options.defaultMaxTokens ?? 4096;
   }
 
@@ -26,13 +37,15 @@ export class OpenAIProvider implements LLMProvider {
     const choice = request.toolChoice ?? 'auto';
     const useTools = (request.tools?.length ?? 0) > 0 && choice !== 'none';
 
+    // OpenAI caches long prompt prefixes automatically; keep system + cacheablePrefix first and stable.
+    const system = [request.system, request.cacheablePrefix].filter(Boolean).join('\n\n');
     const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-      ...(request.system ? [{ role: 'system' as const, content: request.system }] : []),
+      ...(system ? [{ role: 'system' as const, content: system }] : []),
       ...request.messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
     const params: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = {
-      model: this.model,
+      model: request.model ?? this.model,
       messages,
       max_tokens: request.maxTokens ?? this.defaultMaxTokens,
       ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
@@ -50,7 +63,7 @@ export class OpenAIProvider implements LLMProvider {
             : 'auto';
     }
 
-    const res = await this.client.chat.completions.create(params);
+    const res = await this.client.chat.completions.create(params, request.signal ? { signal: request.signal } : undefined);
     const msg = res.choices[0]?.message;
     const toolCalls: LLMToolCall[] = [];
     for (const call of msg?.tool_calls ?? []) {
@@ -63,15 +76,26 @@ export class OpenAIProvider implements LLMProvider {
       }
       toolCalls.push({ id: call.id, name: call.function.name, input });
     }
-    const inputTokens = res.usage?.prompt_tokens ?? 0;
+    const promptTokens = res.usage?.prompt_tokens ?? 0;
+    const cacheReadTokens = res.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+    const inputTokens = Math.max(0, promptTokens - cacheReadTokens);
     const outputTokens = res.usage?.completion_tokens ?? 0;
     return {
       text: msg?.content ?? '',
       toolCalls,
-      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+      usage: { inputTokens, outputTokens, totalTokens: promptTokens + outputTokens, cacheReadTokens, cacheWriteTokens: 0 },
       model: res.model,
       provider: this.name,
-      stopReason: res.choices[0]?.finish_reason ?? undefined,
+      stopReason: normalizeFinishReason(res.choices[0]?.finish_reason),
     };
   }
+}
+
+function normalizeFinishReason(reason: string | null | undefined): string | undefined {
+  if (!reason) return undefined;
+  if (reason === 'length') return 'max_tokens';
+  if (reason === 'content_filter') return 'refusal';
+  if (reason === 'tool_calls') return 'tool_use';
+  if (reason === 'stop') return 'end_turn';
+  return reason;
 }

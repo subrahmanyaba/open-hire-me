@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { errorMessage } from './errors';
 import { createId } from './ids';
 import type { AgentRunLogger, AgentRunRecord, AgentRunScope, AgentToolCallLog } from './logging';
-import type { LLMProvider, LLMRequest, LLMResponse } from './llm/types';
+import type { LLMCallInfo, LLMProvider, LLMRequest, LLMResponse } from './llm/types';
 import { parseToolInput, toolToSpec, type ToolDefinition, type ToolRegistry } from './tools';
 
 export interface AgentDeps {
@@ -20,20 +20,41 @@ export class AgentExecution {
   tokensUsed = 0;
   readonly toolCalls: AgentToolCallLog[] = [];
   model: string | null = null;
+  /** Per-call gateway accounting (provider, model, attempts, cache tokens, latency) when served by LLMGateway. */
+  readonly llmCalls: LLMCallInfo[] = [];
 
   constructor(
     private readonly llm: LLMProvider,
     /** Correlation ids - mutable so an agent can attach ids discovered mid-run. */
     readonly scope: AgentRunScope,
     private readonly tools?: ToolRegistry<any>,
+    /** Identity forwarded as `metadata.agentName` / `metadata.feature` so the gateway can route per agent. */
+    private readonly agent?: { agentName: string; feature: string; purpose?: string },
   ) {}
 
   /** Raw completion; usage and returned tool calls are recorded. */
   async complete(request: LLMRequest): Promise<LLMResponse> {
-    const res = await this.llm.complete(request);
+    const req: LLMRequest = this.agent
+      ? {
+          ...request,
+          metadata: {
+            agentName: this.agent.agentName,
+            feature: this.agent.feature,
+            ...(this.agent.purpose ? { purpose: this.agent.purpose } : {}),
+            ...(request.metadata ?? {}),
+          },
+        }
+      : request;
+    const res = await this.llm.complete(req);
     this.tokensUsed += res.usage.totalTokens;
     this.model = res.model;
-    for (const call of res.toolCalls) this.toolCalls.push({ id: call.id, name: call.name, input: call.input });
+    if (res.gateway) this.llmCalls.push(res.gateway);
+    for (const call of res.toolCalls) {
+      // `llm` rides along in the persisted toolCalls JSON (AgentRun schema unchanged).
+      const entry: AgentToolCallLog & { llm?: LLMCallInfo } = { id: call.id, name: call.name, input: call.input };
+      if (res.gateway) entry.llm = res.gateway;
+      this.toolCalls.push(entry);
+    }
     return res;
   }
 
@@ -78,6 +99,8 @@ export class AgentExecution {
 export abstract class BaseAgent<I, O> {
   abstract readonly name: string;
   abstract readonly featureName: string;
+  /** Default LLM routing purpose for this agent's calls (e.g. 'extract'); per-call `metadata.purpose` wins. */
+  readonly purpose?: string;
 
   constructor(protected readonly deps: AgentDeps) {}
 
@@ -96,7 +119,11 @@ export abstract class BaseAgent<I, O> {
     const clock = this.deps.clock ?? (() => new Date());
     const startedAt = clock();
     const t0 = performance.now();
-    const exec = new AgentExecution(this.deps.llm, { ...scope }, this.deps.tools);
+    const exec = new AgentExecution(this.deps.llm, { ...scope }, this.deps.tools, {
+      agentName: this.name,
+      feature: this.featureName,
+      ...(this.purpose ? { purpose: this.purpose } : {}),
+    });
     let output: O | undefined;
     let failure: unknown;
     try {
