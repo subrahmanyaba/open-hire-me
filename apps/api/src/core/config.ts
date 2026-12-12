@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseOrThrow, zBooleanish } from '@platform/shared';
+import { llmGatewayConfigFromEnv, parseOrThrow, zBooleanish, type RouteConfig } from '@platform/shared';
 import type { AppConfig } from './contracts';
 
 const csv = z
@@ -12,6 +12,24 @@ const csv = z
       .filter(Boolean),
   );
 
+/** Every feature that owns background workers (also the default WORKER_FEATURES). */
+export const WORKER_FEATURE_NAMES = ['onboarding', 'sourcing', 'matching', 'outreach', 'interview', 'client-feedback'] as const;
+
+/**
+ * Agent -> LLM gateway purpose. The gateway's generic purposes (classify, answer, plan, extract, compose, score,
+ * converse) pick tier (cheap/strong model), effort, max_tokens and timeout class. ReachoutAgent (classify /
+ * answer / compose) and LiveInterviewAgent.score route by their per-call `task`/`op` metadata.
+ * LLM_MODEL_ROUTES (JSON) is merged over this map.
+ */
+export const AGENT_LLM_ROUTES: Record<string, RouteConfig> = {
+  OnboardingAgent: { purpose: 'extract' },
+  MatchingAgent: { purpose: 'extract' },
+  ClientFeedbackAgent: { purpose: 'compose' },
+  ScreeningSourcingAgent: { purpose: 'plan' },
+  LiveInterviewAgent: { purpose: 'converse' },
+  'LiveInterviewAgent.plan': { purpose: 'converse', effort: 'medium' },
+};
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   API_HOST: z.string().default('0.0.0.0'),
@@ -21,10 +39,13 @@ const EnvSchema = z.object({
   QUEUE_DRIVER: z.enum(['bullmq', 'memory']).default('memory'),
   REDIS_URL: z.string().default('redis://localhost:6379'),
   RUN_WORKERS: zBooleanish.default(true),
+  WORKER_FEATURES: csv,
+  OUTBOX_POLL_MS: z.coerce.number().int().positive().optional(),
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().positive().default(50),
   MOCK_LLM_MODE: zBooleanish.default(true),
   LLM_PROVIDER: z.enum(['anthropic', 'openai']).default('anthropic'),
   ANTHROPIC_API_KEY: z.string().optional(),
-  ANTHROPIC_MODEL: z.string().default('claude-sonnet-5-5'),
+  ANTHROPIC_MODEL: z.string().default('claude-opus-5-5'),
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_MODEL: z.string().default('gpt-4o-mini'),
   SOURCING_CRON_EVERY_MS: z.coerce.number().int().positive().default(300_000),
@@ -45,6 +66,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const e = parseOrThrow(EnvSchema, cleaned, 'Invalid environment configuration');
   const dataDriver = e.DATA_DRIVER ?? (e.DATABASE_URL ? 'prisma' : 'memory');
   const corsOrigins = e.CORS_ORIGINS.length > 0 ? e.CORS_ORIGINS : [e.WEB_BASE_URL];
+  const unknownFeatures = e.WORKER_FEATURES.filter((f) => !(WORKER_FEATURE_NAMES as readonly string[]).includes(f));
+  if (unknownFeatures.length > 0) {
+    throw new Error(`WORKER_FEATURES: unknown feature(s) ${unknownFeatures.join(', ')} (known: ${WORKER_FEATURE_NAMES.join(', ')})`);
+  }
+  const gateway = llmGatewayConfigFromEnv({ ...cleaned, ANTHROPIC_MODEL: e.ANTHROPIC_MODEL, OPENAI_MODEL: e.OPENAI_MODEL });
   return {
     nodeEnv: e.NODE_ENV,
     host: e.API_HOST,
@@ -54,12 +80,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     queueDriver: e.QUEUE_DRIVER,
     redisUrl: e.REDIS_URL,
     runWorkers: e.QUEUE_DRIVER === 'memory' ? true : e.RUN_WORKERS,
+    // Memory queues live in-process, so a memory-mode process must run every feature's workers.
+    workerFeatures: e.QUEUE_DRIVER === 'memory' || e.WORKER_FEATURES.length === 0 ? [...WORKER_FEATURE_NAMES] : e.WORKER_FEATURES,
+    outbox: { intervalMs: e.OUTBOX_POLL_MS, batchSize: e.OUTBOX_BATCH_SIZE },
     mockLlm: e.MOCK_LLM_MODE,
     llmProvider: e.LLM_PROVIDER,
     anthropicApiKey: e.ANTHROPIC_API_KEY,
     anthropicModel: e.ANTHROPIC_MODEL,
     openaiApiKey: e.OPENAI_API_KEY,
     openaiModel: e.OPENAI_MODEL,
+    llmGateway: { ...gateway, routes: { ...AGENT_LLM_ROUTES, ...gateway.routes } },
     sourcingCronEveryMs: e.SOURCING_CRON_EVERY_MS,
     sourcingBatchThreshold: e.SOURCING_BATCH_THRESHOLD,
     scheduleLinkTtlHours: e.SCHEDULE_LINK_TTL_HOURS,

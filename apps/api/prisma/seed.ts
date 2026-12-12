@@ -5,23 +5,17 @@
  * in-process (QUEUE_DRIVER=memory) so the seed can wait for every agent to finish before exiting.
  * Idempotent: does nothing (but prints the demo links) when jobs already exist; pass --force to seed again.
  */
-import { loadConfig } from '../src/core/config';
+import { loadConfig, WORKER_FEATURE_NAMES } from '../src/core/config';
 import { createContainer } from '../src/core/container';
+import { loadDotEnv } from '../src/core/env';
 import { formatSeedSummary, seedPlatform } from '../src/core/seed/seed-platform';
 import { buildServer } from '../src/core/server';
 import { startWorkers } from '../src/core/workers';
 
-for (const file of ['.env', '../../.env']) {
-  try {
-    process.loadEnvFile(file);
-    break;
-  } catch {
-    /* file absent */
-  }
-}
+loadDotEnv();
 
 async function main(): Promise<void> {
-  const config = { ...loadConfig(), queueDriver: 'memory' as const, runWorkers: true };
+  const config = { ...loadConfig(), queueDriver: 'memory' as const, runWorkers: true, workerFeatures: [...WORKER_FEATURE_NAMES] };
   const container = createContainer(config);
   if (container.mode === 'memory') {
     console.warn('[seed] DATA_DRIVER=memory: data lives only in this process. Start the API with DATA_DRIVER=memory instead - it auto-seeds on boot.');

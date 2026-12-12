@@ -2,7 +2,8 @@
  * Live smoke test over real HTTP: walks the whole happy path against a running API, then (optionally) checks that
  * every web page route answers 200.
  *
- *   npm run smoke                                  # boots its own memory-mode API on :4100, runs, shuts it down
+ *   npm run smoke                                  # boots its own memory-mode API (workers + outbox relay
+ *                                                  # in-process) on :4199, runs, shuts it down
  *   SMOKE_API_URL=http://localhost:4000/api npm run smoke     # use an already-running API
  *   SMOKE_WEB_URL=http://localhost:3000 npm run smoke         # also check the web page routes
  *
@@ -16,7 +17,7 @@ import { EXTRA_JOB, DEMO_RECRUITER, strongAnswerScript } from '../apps/api/src/c
 type Json = Record<string, any>;
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BOOT_PORT = Number(process.env.SMOKE_API_PORT ?? 4100);
+const BOOT_PORT = Number(process.env.SMOKE_API_PORT ?? 4199);
 let API = (process.env.SMOKE_API_URL ?? '').replace(/\/+$/, '');
 const WEB = (process.env.SMOKE_WEB_URL ?? '').replace(/\/+$/, '');
 
@@ -66,6 +67,10 @@ async function bootApi(): Promise<ChildProcess> {
       API_PORT: String(BOOT_PORT),
       NODE_ENV: 'development',
       HITL_GATE2_ENABLED: 'true',
+      // One process runs HTTP + every feature's workers + the outbox relay (memory queues are in-process).
+      RUN_WORKERS: 'true',
+      WORKER_FEATURES: '',
+      LOG_LEVEL: 'warn',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -94,6 +99,10 @@ async function main() {
     const health = await get('/health');
     check(health.status === 'ok', 'health not ok');
     ok(`health: data=${health.dataDriver} queue=${health.queueDriver} llm=${health.llm.provider}/${health.llm.model}`);
+
+    const ready = await get('/ready');
+    check(ready.status === 'ready' && ready.checks.database.ok && ready.checks.queue.ok && ready.checks.llm.ok, 'not ready');
+    ok(`ready: ${Object.entries(ready.checks as Record<string, Json>).map(([k, c]) => `${k}=${c.ok ? 'ok' : 'FAIL'}`).join(' ')}`);
 
     const seeded = (await get('/jobs')).items as Json[];
     ok(`seed present: ${seeded.length} job(s)`);

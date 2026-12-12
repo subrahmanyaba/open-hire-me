@@ -6,11 +6,11 @@
   "scripts": {
     "dev": "tsx watch src/main.ts",
     "start": "tsx src/main.ts",
+    "worker": "tsx src/worker.ts",
     "build": "prisma generate && tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "tsc -p tsconfig.json",
     "seed": "tsx prisma/seed.ts",
     "prisma:generate": "prisma generate",
     "db:push": "prisma db push",
