@@ -788,6 +788,12 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
 - API/worker split (`RUN_WORKERS`, `WORKER_FEATURES`, `src/worker.ts`), `/api/ready`, Compose topology with Redis
   persistence, an MCP server.
 
+### Verified in CI (GitHub Actions, every push)
+- typecheck, lint, 300 tests, build and the smoke test (memory mode); `npm audit` (critical, production deps).
+- Docker builds of the api, web and mcp images.
+- Integration on Postgres 16 (pgvector) + Redis 7: `prisma migrate deploy`, drift check, seed, bundled API in
+  prisma + bullmq mode with `NODE_ENV=production`, `/health` + `/ready`, and the 23-step smoke test.
+
 ### Verified (on the development machine: Windows, Node 20)
 - `npm run typecheck` (4 workspaces), `npm run lint` (0 problems), `npm test` (300 tests), `npm run build` (bundled API,
   worker and MCP via tsup + Next.js production build), `npx prisma validate`.
@@ -798,10 +804,12 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
 - MCP live check over stdio against a running API.
 
 ### Not verified (be aware)
-- **Docker Compose stack** (Docker was not available): images, healthchecks and the multi-container worker split were
-  not run.
-- **Postgres + BullMQ code paths** at runtime: the Prisma repositories, raw pgvector SQL, `SKIP LOCKED` relay and BullMQ
-  driver typecheck and are written against the same interfaces, but the test suites run on the memory drivers.
+- **Full Docker Compose stack**: CI builds all three images, but `docker compose up` with the multi-container worker
+  split has not been run end to end.
+- **Postgres + BullMQ beyond the smoke path**: CI's integration job applies the migrations on Postgres 16 + pgvector,
+  checks for schema drift, runs the bundled API in prisma + bullmq mode with `NODE_ENV=production` and passes the
+  23-step smoke test. The unit suites still run on the memory drivers, so prisma-only edge cases (erasure's raw SQL,
+  retention, concurrency under load) are covered only by that smoke run. No load test.
 - **Real-LLM mode**: the gateway is unit-tested with fake providers; no end-to-end run against the Anthropic/OpenAI
   APIs was done for this submission, so prompt quality with real models is unmeasured.
 - **Browser E2E suite**: the auth and role flows were clicked through once in headless Chrome (see Verified), but there
