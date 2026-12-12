@@ -21,7 +21,7 @@
     "@anthropic-ai/sdk": "^0.65.0",
     "bullmq": "^5.61.0",
     "ioredis": "^5.8.1",
-    "openai": "^4.104.0",
+    "openai": "^7.71.0",
     "zod": "^3.25.76",
     "zod-to-json-schema": "^3.24.6"
   }
