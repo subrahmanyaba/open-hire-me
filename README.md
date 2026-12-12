@@ -638,6 +638,9 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
 - **Real-LLM mode**: the gateway is unit-tested with fake providers; no end-to-end run against the Anthropic/OpenAI
   APIs was done for this submission, so prompt quality with real models is unmeasured.
 - **Browser E2E**: pages return 200 and the API flows are smoke-tested, but no Playwright run clicks through the UI.
+- **Dependency advisories**: `npm install` reports 7 high / 1 moderate `npm audit` advisories, all in transitive
+  dependencies of `prisma`, `next`, `zod` and `openai`. Every fix requires a major-version upgrade, so they are
+  deferred (see Roadmap) rather than force-fixed; none affect the local memory-mode demo.
 
 ### Roadmap
 - Realtime push (SSE from the event bus) instead of polling.
@@ -652,6 +655,7 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
 - An eval harness for real-model quality (golden sets, LLM-as-judge, regression gates).
 - Real integrations (ATS, email, sourcing APIs) behind the existing adapters.
 - Voice and video interview adapters.
+- Dependency major upgrades (Prisma, Next.js 16, Zod 4, OpenAI SDK) to clear the `npm audit` advisories.
 
 ---
 

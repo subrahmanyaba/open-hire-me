@@ -114,7 +114,11 @@ export function toJobCriteria(job: Job): JobCriteria {
         }))
       : DEFAULT_RUBRIC;
   const totalWeight = rubric.reduce((s, r) => s + r.weight, 0);
-  rubric = rubric.map((r) => ({ ...r, weight: totalWeight > 0 ? r.weight / totalWeight : 1 / rubric.length }));
+  // 4dp keeps API payloads readable; rubricScore() divides by the weight total, so rounding drift is harmless.
+  rubric = rubric.map((r) => ({
+    ...r,
+    weight: Math.round((totalWeight > 0 ? r.weight / totalWeight : 1 / rubric.length) * 10_000) / 10_000,
+  }));
 
   return {
     jobId: job.id,

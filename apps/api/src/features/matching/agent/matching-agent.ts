@@ -26,6 +26,9 @@ import {
 } from '../domain/scoring';
 import { buildUserMessage, evaluateCandidateTool, MATCHING_SYSTEM_PROMPT } from './rubric-tool';
 
+/** Display precision for breakdown components (the overall score is computed before rounding). */
+const round4 = (n: number): number => Math.round(n * 10_000) / 10_000;
+
 export interface MatchingAgentInput {
   criteria: JobCriteria;
   redacted: RedactedProfile;
@@ -106,8 +109,8 @@ export class MatchingAgent extends BaseAgent<MatchingAgentInput, MatchEvaluation
         summary: `Rejected by hard constraints: ${constraints.results.filter((r) => !r.passed).map((r) => r.detail).join('; ')}`,
         breakdown: {
           rubricScore: 0,
-          similarityScore: similarityScore(input.vectorSimilarity),
-          mustHaveCoverage: constraints.mustHaveCoverage,
+          similarityScore: round4(similarityScore(input.vectorSimilarity)),
+          mustHaveCoverage: round4(constraints.mustHaveCoverage),
           weights: WEIGHTS,
         },
       };
@@ -135,9 +138,9 @@ export class MatchingAgent extends BaseAgent<MatchingAgentInput, MatchEvaluation
       gaps: [...new Set([...gapsFromConstraints, ...output.gaps])],
       summary: output.summary,
       breakdown: {
-        rubricScore: rScore,
-        similarityScore: similarityScore(input.vectorSimilarity),
-        mustHaveCoverage: constraints.mustHaveCoverage,
+        rubricScore: round4(rScore),
+        similarityScore: round4(similarityScore(input.vectorSimilarity)),
+        mustHaveCoverage: round4(constraints.mustHaveCoverage),
         weights: WEIGHTS,
       },
     };
