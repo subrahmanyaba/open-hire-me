@@ -14,7 +14,7 @@ deviation in your final summary.
 
 ## 1. Workspace layout
 ```
-/package.json              npm workspaces: apps/*, packages/*; scripts: dev, build, test, typecheck, seed, lint
+/package.json              npm workspaces: apps/*, packages/*; scripts: dev, build, test, typecheck, seed, smoke
 /tsconfig.base.json
 /docker-compose.yml        pgvector/pgvector:pg16, redis:7, api, web
 /.env.example
@@ -27,10 +27,14 @@ deviation in your final summary.
     container.ts           builds FeatureContext (prisma|memory, queue driver, llm, eventBus, auditLogger, agentRunLogger)
     observability/         GET /api/agent-runs, GET /api/audit-logs
     server.ts              Fastify bootstrap; registers every feature module
-    workers.ts             starts every feature's workers + cron
+    workers.ts             starts the workers + cron of WORKER_FEATURES (declares the rest, see §12)
+    outbox/                outbox relay (OutboxEvent rows -> EventBus)
+  src/main.ts              HTTP entrypoint (+ in-process workers when RUN_WORKERS) + outbox relay
+  src/worker.ts            worker entrypoint (no HTTP): WORKER_FEATURES workers + outbox relay
   src/features/<name>/{domain,agent,workers,repository,api}/ + index.ts
   test/                    cross-feature Vitest suites (the 4 required tests)
 /apps/web                  package name "@platform/web"   (Next.js 15 App Router, Tailwind, shadcn/ui)
+/apps/mcp                  package name "@platform/mcp"   (MCP server; talks only to the REST API)
 ```
 
 ### Import rules (enforced by test/architecture.test.ts)
@@ -73,6 +77,10 @@ features build their own `StateMachine` from it.
 | SCORED -> CLIENT_NOTIFIED (HITL 2 sign-off if enabled) -> HIRED / REJECTED | client-feedback |
 
 A feature may READ any table (persisted state is the integration surface) but only WRITES the rows/transitions it owns.
+Since round 2 this is enforced in code: `MATCH_OWNERSHIP` (core/contracts) maps every `from -> to` match transition to
+its owner, and every JobMatch state change goes through `transitionMatch(ctx, { feature, matchId, from, to, ... })`,
+which rejects illegal (`InvalidTransitionError`, 409) and unowned (`TransitionOwnershipError`, 403) transitions and
+commits state + audit row + outbox events atomically (see §12).
 (Exception: the matching approve route records `approvedBy/approvedAt` and publishes `OUTREACH_APPROVED`; the state
 moves to OUTREACH_SENT only when outreach actually sends.)
 
@@ -88,7 +96,8 @@ moves to OUTREACH_SENT only when outreach actually sends.)
 | `INTERVIEW_SCORED` | `{ matchId, sessionId }` | interview | client-feedback |
 | `CLIENT_REPORT_DELIVERED` | `{ matchId, reportId }` | client-feedback | (UI/audit) |
 
-Queue names: `onboarding`, `sourcing`, `matching`, `outreach`, `interview`, `client-feedback`.
+Queue names: `onboarding`, `sourcing`, `matching`, `outreach`, `interview`, `client-feedback`; the EventBus uses
+`domain-events` plus one delivery queue per subscriber, `domain-events.<subscriber>` (see §12).
 Idempotency jobIds: `source:{batchId}`, `match:{jobId}:{sourcedCandidateId}`, `outreach:{matchId}:initial`,
 `reply:{messageId}`, `slotlink:{matchId}`, `report:{matchId}`. Re-running must never double-send email.
 
@@ -134,14 +143,16 @@ Pick the impl via `ctx.mode`.
   `POST /interview/:token/messages` {content} -> {reply, done, turn}; `GET /interview/sessions/:id/score`
 - client-feedback: `GET /reports`; `GET /reports/:id`; `POST /reports/:matchId/signoff` {recruiter};
   `POST /reports/:id/decision` {decision: HIRED|REJECTED}; `GET /settings/hitl`; `PUT /settings/hitl` {gate2Enabled}
-- core: `GET /health`; `GET /agent-runs?jobId=&candidateId=&batchId=&limit=`; `GET /audit-logs?entityId=&limit=`;
-  `GET /pipeline/summary` (counts per MatchState and JobState)
+- core: `GET /health` (liveness); `GET /ready` (readiness: Postgres + Redis pings, LLM gateway breaker state; 503 when
+  not ready); `GET /agent-runs?jobId=&candidateId=&batchId=&matchId=&agentName=&featureName=&correlationId=&limit=`;
+  `GET /audit-logs?entityId=&entityType=&actor=&correlationId=&limit=`; `GET /pipeline/summary` (counts per
+  MatchState and JobState)
 
 Errors: `{ error: { code, message } }` with proper status codes (400 validation, 404, 409 invalid transition).
 
 ## 8. Prisma models (apps/api/prisma/schema.prisma)
 `Job, SourcingBatch, SourcedCandidate, JobMatch, OutreachThread, OutreachMessage, InterviewSlot, InterviewSession,
-InterviewMessage, ClientReport, AgentRun, AuditLog, AppSetting`. Embeddings: `Unsupported("vector(1536)")?` columns on
+InterviewMessage, ClientReport, AgentRun, AuditLog, AppSetting`, plus (round 2) `OutboxEvent` and `DeadLetter`. Embeddings: `Unsupported("vector(1536)")?` columns on
 Job and SourcedCandidate with raw-SQL similarity; also store `embeddingJson Json?` so the memory path works.
 
 ## 9. Testing conventions
@@ -160,8 +171,10 @@ Commands: `npm run typecheck`, `npm test` (root, all workspaces), `npm test -w @
   must not import sibling features. Non-test feature code imports only `core/contracts` from core.
 - New env `DATA_DRIVER=prisma|memory` (defaults to prisma iff `DATABASE_URL` is set). Also `RUN_WORKERS`, `API_PORT`,
   `API_HOST`, `CORS_ORIGINS`.
-- EventBus rides an internal queue named `domain-events` (`EVENTS_QUEUE`). Subscriber errors are logged, not
-  redelivered - subscribers should just enqueue work on their own queue with an `IDEMPOTENCY.*` jobId.
+- EventBus rides an internal queue named `domain-events` (`EVENTS_QUEUE`). ~~Subscriber errors are logged, not
+  redelivered~~ - superseded in round 2 (§12): each subscriber has its own delivery queue, handler errors are rethrown
+  and retried, and exhausted deliveries are dead-lettered. Subscribers should still just enqueue work on their own
+  queue with an `IDEMPOTENCY.*` jobId.
 - The BullMQ driver encodes `:` in jobIds as `__` (BullMQ forbids `:`); the memory driver keeps them as they are.
 - AgentRun has extra columns: `matchId, model, input, output, startedAt, finishedAt`.
 - `light-my-request` is pinned to 6.6.0 (the newer release needs `cookie@2`, which requires Node 22).
@@ -232,3 +245,45 @@ Commands: `npm run typecheck`, `npm test` (root, all workspaces), `npm test -w @
 - `src/core/seed/seed-platform.ts` `seedPlatform(app, ctx)` seeds through the public API + events (no feature imports).
   `npm run seed` (Postgres, in-process memory queues, idempotent) and memory-mode boot (`SEED_ON_BOOT`, default true
   when `DATA_DRIVER=memory`) both use it.
+
+## 12. Round 2 - reliability, LLM gateway, split deployment, MCP (as built)
+
+**Transactional outbox.** Features never call `eventBus.publish` directly after a write. Events are written as
+`OutboxEvent` rows in the same transaction as the state change (`transitionMatch({ events })`, `Outbox.enqueue(tx, ...)`,
+`Outbox.write(ctx, ...)`); the relay (`core/outbox/relay.ts`) publishes `PENDING` rows and marks them `PUBLISHED`.
+Failed publishes back off exponentially (`availableAt`) and become `FAILED` after 10 attempts. Postgres relays claim rows
+with `FOR UPDATE SKIP LOCKED`, so any number of relays may run; main.ts and worker.ts both start one
+(`OUTBOX_POLL_MS`, `OUTBOX_BATCH_SIZE`). The idempotency key is stored as `{event}:{key}` and doubles as the bus job id,
+so a republish after a crash is deduped. Tests drain the relay deterministically via `ctx.settle()`.
+
+**Event delivery semantics (replaces §10's "logged, not redelivered").** `publish -> domain-events` (one job per event,
+deduped by idempotency key) `-> dispatcher -> one delivery job per subscriber on domain-events.<subscriber>`.
+At-least-once per subscriber: 5 attempts with exponential backoff, the handler error is rethrown, and after the last
+attempt the queue error handler writes a `DeadLetter` row (queue, jobId, payload, error, attempts, correlationId).
+A failing subscriber never blocks the others. A job that is re-enqueued with the id of a permanently failed job
+replaces it. Workers that receive work too early throw `NotReadyError` (retried) instead of silently skipping it.
+
+**Correlation ids.** `x-correlation-id` (or a generated `corr_*`) is echoed on every response, carried by
+AsyncLocalStorage into outbox rows, event envelopes, queue jobs and finally `AgentRun.correlationId` /
+`AuditLog.correlationId` (`?correlationId=` filters on both endpoints).
+
+**API / worker split.** `RUN_WORKERS=false` makes `main.ts` HTTP-only; `src/worker.ts` (`npm run worker -w
+@platform/api`) runs the workers of `WORKER_FEATURES` (comma list; default all; needs `QUEUE_DRIVER=bullmq` +
+`DATA_DRIVER=prisma`). Because all workers share one `domain-events` queue, whichever worker dequeues an event fans it
+out, so `startWorkers()` *declares* the subscriptions of the features it does not run (`EventBus.declare(event, name)`)
+and their deliveries wait in their own queues for the owning worker. Subscriptions must therefore be named.
+docker-compose runs `api` (HTTP), `worker-pipeline` (onboarding, sourcing, matching, client-feedback) and
+`worker-realtime` (outreach, interview) from one image.
+
+**LLM gateway** (`packages/shared/src/llm/gateway*.ts`). With `MOCK_LLM_MODE=false` and an API key, `ctx.llm` is an
+`LLMGateway`: per-route model tier (strong `claude-opus-5-5` / cheap `claude-haiku-5-5` by default), effort, max_tokens
+floor, call-class timeouts, retries with jitter (honours retry-after), per-provider circuit breaker, optional fallback
+provider, RPM / in-flight limits, daily USD / token budget, prompt caching. Routes resolve
+`metadata.routeKey -> <agent>.<purpose> -> <purpose> -> <agent> -> <feature> -> default`; core maps agents onto
+purposes (`AGENT_LLM_ROUTES` in core/config.ts: Onboarding/Matching -> extract, ClientFeedback -> compose,
+ScreeningSourcing -> plan, LiveInterview -> converse, its `plan` op -> converse + medium effort; Reachout uses
+classify/answer/compose and the interview `score` op uses score). `LLM_MODEL_ROUTES` (JSON) overrides. Mock mode, and
+a real mode without an API key, use `MockLLMProvider` directly (agents only register mock handlers on it).
+
+**MCP server** (`apps/mcp`): 19 tools, 2 resources, 2 prompts over stdio or Streamable HTTP (bearer token). It calls
+only the public REST API (`PLATFORM_API_URL`); `test/boundaries.test.ts` forbids importing api/web source.

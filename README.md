@@ -1,349 +1,658 @@
 # Agentic Talent Sourcing, Screening & Conversational Interview Platform
 
-A stateful, multi-agent recruiting platform: six LLM agents take a raw job description all the way to a hiring
-decision. The stages are batch sourcing, PII-blind matching, personalised outreach, slot booking, an adaptive chat
-interview and an executive client brief. Two human-in-the-loop gates sit along the way, and every agent run is
-traced.
+A multi-agent recruiting platform. Six LLM agents take a raw job description all the way to a hiring decision:
+they decompose the JD, source candidates in batches, score them blind (PII removed), write personalised outreach,
+book an interview slot, run an adaptive chat interview, and write an executive brief for the client. A recruiter
+approves at two checkpoints, and every agent run is traced. It runs on a laptop with **no Docker, no database and no
+API keys** (in-memory mode with a deterministic mock LLM), and the same code runs on Postgres + pgvector, Redis/BullMQ
+and Claude through a production-style LLM gateway.
 
-- **Backend** `apps/api`: Node 20, TypeScript, Fastify, Zod, Prisma + PostgreSQL/pgvector, BullMQ + Redis
-- **Frontend** `apps/web`: Next.js 15 App Router, Tailwind, shadcn/ui (Recruiter Command Center + Candidate Experience Simulator)
-- **Primitives** `packages/shared`: `BaseAgent`, `ToolRegistry`, `LLMProvider` (Anthropic / OpenAI / deterministic mock),
-  `QueuePrimitive` (BullMQ + memory), `EventBus`, `StateMachine`, `PIIRedactor`, `AuditLogger`, Zod helpers
-- **Runs without infrastructure**: `DATA_DRIVER=memory QUEUE_DRIVER=memory MOCK_LLM_MODE=true` runs the whole
-  pipeline in one process, auto-seeded with demo data.
+> The original brief is in [`plan.md`](plan.md). Cross-feature contracts (events, queues, ownership, API shapes) are
+> in [`docs/CONTRACTS.md`](docs/CONTRACTS.md).
+
+**Contents:** [How it works](#how-it-works-in-plain-english) ·
+[Quick start](#quick-start-no-docker-2-commands) · [5-minute demo](#guided-5-minute-demo) ·
+[Docker & real LLM](#full-setup-docker-compose-real-llm-env-reference) · [System architecture](#system-architecture) ·
+[Code architecture](#code-architecture) · [The agents](#the-six-agents) ·
+[Reliability & safety](#reliability-safety--observability) · [Decisions & trade-offs](#architecture-decisions--trade-offs) ·
+[Testing](#testing) · [MCP](#drive-it-from-claude-mcp) · [Status & roadmap](#project-status)
 
 ---
 
-## Architecture
+## How it works in plain English
+
+Picture a small recruiting agency with **six AI teammates** standing along a **conveyor belt**. A **candidate folder**
+moves down the belt, and each teammate does one job before passing it on:
+
+1. **The intake specialist** (OnboardingAgent) reads the client's job description and turns it into a checklist:
+   must-have skills, years of experience, location rules, a weighted scoring rubric and search queries.
+2. **The sourcer** (ScreeningSourcingAgent) runs those searches over talent pools (simulated LinkedIn, GitHub and
+   open-web sources here), removes duplicates and obvious non-fits, and drops a folder for every promising person on
+   the belt. It works in **batches**: on a timer, when enough new jobs pile up, or when a recruiter presses a button.
+3. **The screener** (MatchingAgent) first **blacks out** everything that could bias a decision (name, email, photo,
+   pronouns, age, address, school names, graduation years), then scores the person against the rubric. Every claim
+   must quote the profile word for word, or it is thrown out.
+4. 🧍 **Checkpoint 1 (a human recruiter)** reviews the blind folder and decides: *contact this person, or not?* Nobody
+   is ever contacted without this approval.
+5. **The outreach coordinator** (ReachoutAgent) writes a personalised email, reads the candidate's reply (interested,
+   not interested, or a question), answers questions and sends a link to pick an interview time.
+6. **The interviewer** (LiveInterviewAgent) runs a 6-8 question chat interview that adapts as it goes: it digs
+   deeper on vague answers, raises the difficulty on strong ones and targets the gaps the screener found. It then
+   produces a 0-100 **Caliber Score**.
+7. **The account manager** (ClientFeedbackAgent) writes a one-page brief for the client: scores, verified quotes from
+   the interview, risks and a recommendation, with a full audit trail.
+8. 🧍 **Checkpoint 2 (a human recruiter)** signs off the brief before the client sees it (this gate can be switched
+   off). The client then records *Hired* or *Rejected*.
+
+Two rules make this reliable. Teammates **never talk to each other directly**: they only read the folder (the
+database) and ring a bell (a domain event) when they are done. And every move of the folder is **written down**: who
+did what, with which model, how many tokens, how long it took, and why.
+
+---
+
+## Quick start (no Docker, 2 commands)
+
+Requirements: **Node.js 20+** and npm (`.env` files are loaded with `process.loadEnvFile`, Node 20.12+; on older 20.x
+use inline variables). Nothing else: no database, Redis or API key.
+
+```bash
+npm install
+npm run dev
+```
+
+The commands are the same on Windows (PowerShell), macOS and Linux. `npm run dev` starts:
+
+- the **API** on http://localhost:4000/api, in memory mode with in-process queues and a deterministic mock LLM. It
+  seeds demo data through the real six-agent pipeline on every boot (about 5-10 s);
+- the **web app** on http://localhost:3000. Open this one. The first page load compiles for a few seconds.
+
+When the seed finishes, the API terminal prints a banner like this (ids and tokens are random on every boot):
+
+```text
+================ Demo data ================
+  job   1ad68707-…  ACTIVE_SOURCING Frontend Engineer
+  job   5cc65132-…  ACTIVE_SOURCING Machine Learning Engineer
+  job   cd7d4106-…  ACTIVE_SOURCING Senior Backend Engineer
+  sourcing batches: 1   pending HITL approvals: 11
+  match 1ee6714a-…  SLOT_SELECTED   interview Frontend Engineer  interviewToken=GYNLkClw…
+  match 011683e7-…  ACKNOWLEDGED    schedule  Senior Backend Engineer  scheduleToken=BvS-zAwd…
+  match 1c5bf0da-…  SCORED          report    Machine Learning Engineer  interviewToken=uYFPcEve…
+  match d44b16ad-…  OUTREACH_SENT   inbox     Frontend Engineer
+
+  Recruiter command center : http://localhost:3000/
+  HITL approvals           : http://localhost:3000/approvals
+  Candidate inbox          : http://localhost:3000/candidate/inbox
+  Slot picker (ACKNOWLEDGED): http://localhost:3000/schedule/<scheduleToken>
+  Interview room (SLOT_SELECTED): http://localhost:3000/interview/<interviewToken>
+  Client report            : http://localhost:3000/reports/<reportId>
+===========================================
+```
+
+So you can jump into the middle of the pipeline straight away: one candidate is waiting for a reply, one can pick a
+slot, one can be interviewed, and one has a finished brief awaiting sign-off. Eleven more are waiting for approval.
+
+Run the two halves separately if you prefer: `npm run dev:api` and `npm run dev:web`.
+
+### Optional: setting environment variables
+
+No variables are needed for the demo. To change something (for example to use a real model, see
+[Real LLM mode](#real-llm-mode)), either create a `.env` file in the repo root (works everywhere; see
+[`.env.example`](.env.example)) or set variables inline. **The syntax differs by shell:**
+
+| Shell | Example |
+|---|---|
+| macOS / Linux (bash, zsh) | `MOCK_LLM_MODE=false ANTHROPIC_API_KEY=sk-ant-... npm run dev` |
+| Windows PowerShell | `$env:MOCK_LLM_MODE='false'; $env:ANTHROPIC_API_KEY='sk-ant-...'; npm run dev` |
+| Windows cmd.exe | `set "MOCK_LLM_MODE=false" && set "ANTHROPIC_API_KEY=sk-ant-..." && npm run dev` |
+
+PowerShell `$env:` variables persist for the rest of that terminal session. Close the terminal (or
+`Remove-Item Env:MOCK_LLM_MODE`) to go back to the defaults.
+
+---
+
+## Guided 5-minute demo
+
+Everything below happens in the browser at http://localhost:3000. The left sidebar switches between the
+**Recruiter Command Center** (dashboard, jobs, sourcing, approvals, reports) and the **Candidate Experience** (inbox,
+slot picker, interview room). On most pages a **Trace** button opens the agent execution drawer.
+
+| # | Where | Click | What you should see |
+|---|---|---|---|
+| 1 | **Dashboard** `/` | – | Pipeline counts by state, recent agent runs, 3 seeded jobs. |
+| 2 | Dashboard | **Run Batch Sourcing Now** | A MANUAL batch: the ScreeningSourcingAgent searches the 3 simulated sources and MatchingAgent scores new candidates. Open `/sourcing` to see each profile's provenance (adapter, query, URL, confidence). |
+| 3 | *(optional)* **Jobs** → **New job** `/jobs/new` | paste any JD → submit | The OnboardingAgent returns boolean queries, must-have skills, a weighted rubric and an embedding within about a second (mock LLM). |
+| 4 | **Approvals** `/approvals` | pick a candidate | The **blind** review: redacted profile with cited quotes highlighted, rubric bars, hard constraints, fairness audit, and no name or contact details. |
+| 5 | Approvals | **Approve for Outreach** | HITL gate 1 is recorded. The ReachoutAgent writes and "sends" a personalised email. (Rejecting needs a reason.) |
+| 6 | **Candidate inbox** `/candidate/inbox` | open the newest thread | The email the candidate received. |
+| 7 | Inbox | **Simulate reply: Positive** (or type a reply) | The agent classifies the reply as `POSITIVE_ACK`, answers, and sends a time-limited **slot link**. Try *Question* too: it answers and waits. |
+| 8 | Inbox → slot link `/schedule/:token` | choose a slot → **Book** | The match moves to `SLOT_SELECTED` and you get the interview link. Expired links return 410, double booking returns 409. |
+| 9 | **Interview room** `/interview/:token` | **Start interview**, answer 6-8 questions | The interviewer adapts: vague answers get probed, strong answers get harder follow-ups. A *Turn x / N* counter shows progress. Detailed answers that mention the job's skills score high; one-liners score low. |
+| 10 | **Reports** `/reports` → the new report | – | Caliber gauge and dimension bars, risks, verified transcript quotes, recommendation, full audit trail. |
+| 11 | Report | **Sign off & deliver** | HITL gate 2. The match becomes `CLIENT_NOTIFIED`. (Gate 2 can be toggled on `/reports`; when off, briefs deliver immediately.) |
+| 12 | Report | **Hired** (or **Rejected**) | The client decision is recorded and the match ends in `HIRED`. The dashboard counts update. |
+
+Shortcuts: steps 8-12 can start from the seeded candidates. Use the slot-picker, interview and report URLs from the
+API banner, or open the seeded threads in the inbox.
+
+---
+
+## Full setup (Docker Compose, real LLM, env reference)
+
+### Docker Compose
+
+```bash
+cp .env.example .env          # optional; defaults are fine
+docker compose up --build     # web :3000, api :4000
+```
+
+| Service | Image / command | Purpose | Health / restart |
+|---|---|---|---|
+| `postgres` | `pgvector/pgvector:pg16` | System of record + vector similarity (`vector(1536)` columns) | `pg_isready`; `unless-stopped`; volume `pgdata` |
+| `redis` | `redis:7-alpine --appendonly yes` | BullMQ queues and the event bus, **AOF persistence** so queued and delayed jobs survive restarts | `redis-cli ping`; volume `redisdata` |
+| `api` | `apps/api/Dockerfile` (default CMD) | `prisma db push` → idempotent seed (`SEED_ON_START`) → HTTP API with `RUN_WORKERS=false` + outbox relay | `GET /api/ready` (DB + Redis + LLM) |
+| `worker-pipeline` | same image, `npx tsx src/worker.ts` | `WORKER_FEATURES=onboarding,sourcing,matching,client-feedback` + outbox relay | starts after `api` is healthy |
+| `worker-realtime` | same image, `npx tsx src/worker.ts` | `WORKER_FEATURES=outreach,interview` (latency-sensitive) + outbox relay | starts after `api` is healthy |
+| `web` | `apps/web/Dockerfile` (Next.js standalone) | UI | after `api` is healthy |
+| `mcp` *(profile `mcp`)* | `apps/mcp/Dockerfile` | MCP server over Streamable HTTP on :4100 | `/healthz`; needs `MCP_AUTH_TOKEN` |
+
+MCP is opt-in: `MCP_AUTH_TOKEN=<secret> docker compose --profile mcp up --build`.
+
+> **Not verified here:** the Compose stack was not run on the development machine (no Docker available). The file was
+> checked for structure, and the API, worker and seed entrypoints it calls are exercised in memory mode. See
+> [Project status](#project-status).
+
+To run against your own Postgres/Redis without Docker:
+
+```bash
+# Postgres with the pgvector extension and Redis must be running.
+# .env: DATABASE_URL=postgresql://... QUEUE_DRIVER=bullmq REDIS_URL=redis://localhost:6379
+npm run db:push        # sync the Prisma schema
+npm run seed           # idempotent; `npm run seed -- --force` seeds another round
+npm run dev:api        # HTTP + all workers in one process (RUN_WORKERS=true)
+# or split: RUN_WORKERS=false for the API, plus one or more `npm run worker -w @platform/api` with WORKER_FEATURES
+```
+
+### Real LLM mode
+
+```bash
+# macOS / Linux
+MOCK_LLM_MODE=false ANTHROPIC_API_KEY=sk-ant-... npm run dev
+# Windows PowerShell
+$env:MOCK_LLM_MODE='false'; $env:ANTHROPIC_API_KEY='sk-ant-...'; npm run dev
+```
+
+All calls then go through the **LLM gateway**. Each agent maps to a *purpose*, and each purpose picks a model tier and
+settings:
+
+| Purpose | Used by | Tier (default model) | Effort | Call class |
+|---|---|---|---|---|
+| `extract` | OnboardingAgent, MatchingAgent | strong (`claude-opus-5-5`) | medium | batch (120 s) |
+| `compose` | ClientFeedbackAgent, ReachoutAgent (email) | strong | medium | batch |
+| `score` | LiveInterviewAgent (final scoring) | strong | high | batch |
+| `converse` | LiveInterviewAgent (turns; `plan` op at medium effort) | strong | low | interactive (20 s) |
+| `plan` | ScreeningSourcingAgent | cheap (`claude-haiku-5-5`) | low | batch |
+| `classify`, `answer` | ReachoutAgent (reply intent, questions) | cheap | low | interactive |
+
+Override with `LLM_MODEL_ROUTES` (JSON), for example `{"MatchingAgent":{"purpose":"score"}}`. Set
+`LLM_PROVIDER=openai` + `OPENAI_API_KEY` for OpenAI, or `LLM_FALLBACK_PROVIDER=openai` to fall back to it when
+Anthropic keeps failing. Whatever the model returns, the deterministic guardrails described below still apply (verbatim
+evidence, score caps, integrity penalties, recommendation policy). With `MOCK_LLM_MODE=false` but no key, the API logs
+a warning and uses the mock.
+
+### Environment variable reference
+
+Everything is optional. Grouped and commented in [`.env.example`](.env.example).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATA_DRIVER` | `prisma` if `DATABASE_URL` set, else `memory` | Repository implementation |
+| `DATABASE_URL` | – | PostgreSQL with pgvector |
+| `QUEUE_DRIVER` | `memory` | `bullmq` (Redis) or in-process `memory` |
+| `REDIS_URL` | `redis://localhost:6379` | BullMQ connection |
+| `RUN_WORKERS` | `true` | Run workers inside the API process (forced on with memory queues) |
+| `WORKER_FEATURES` | all | Comma list of features whose workers a process runs (bullmq only) |
+| `OUTBOX_POLL_MS` / `OUTBOX_BATCH_SIZE` | 500 (memory) or 1000 (prisma) / 50 | Outbox relay polling |
+| `MOCK_LLM_MODE` | `true` | Deterministic mock LLM (no network) |
+| `LLM_PROVIDER` / `LLM_FALLBACK_PROVIDER` | `anthropic` / `none` | Primary and fallback provider |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_MODEL_CHEAP` | –, `claude-opus-5-5`, `claude-haiku-5-5` | Anthropic strong/cheap tiers |
+| `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_MODEL_CHEAP`, `OPENAI_BASE_URL` | –, `gpt-4o-mini`, –, – | OpenAI |
+| `LLM_PROMPT_CACHING` | `true` | Cache system prompt + tool definitions |
+| `LLM_TIMEOUT_INTERACTIVE_MS` / `LLM_TIMEOUT_BATCH_MS` | 20000 / 120000 | Per-attempt timeouts |
+| `LLM_MAX_ATTEMPTS`, `LLM_RETRY_BASE_MS`, `LLM_RETRY_MAX_MS` | 3, 500, 20000 | Retries with backoff + jitter |
+| `LLM_BREAKER_THRESHOLD` / `LLM_BREAKER_COOLDOWN_MS` | 5 / 30000 | Circuit breaker per provider |
+| `LLM_RPM` / `LLM_MAX_INFLIGHT` | unlimited | Client-side rate limits |
+| `LLM_DAILY_BUDGET_USD` / `LLM_DAILY_BUDGET_TOKENS` | none | Daily spend guard |
+| `LLM_MODEL_ROUTES` | – | JSON route overrides |
+| `SOURCING_CRON_EVERY_MS` | 300000 | Sourcing cron interval |
+| `SOURCING_BATCH_THRESHOLD` | 3 | Onboarded jobs that trigger a batch |
+| `SOURCING_LIVE_WEB_ENABLED` / `_ENDPOINT` / `_API_KEY` | `false` | Optional live web/API sourcing adapter |
+| `SCHEDULE_LINK_TTL_HOURS` | 72 | Slot-link expiry |
+| `HITL_GATE2_ENABLED` | `true` | Default for gate 2 (the UI toggle overrides it) |
+| `SEED_ON_BOOT` / `SEED_ON_START` | `true` in memory mode / `true` (Docker) | Seed the demo |
+| `API_PORT`, `API_HOST`, `CORS_ORIGINS`, `WEB_BASE_URL` | 4000, 0.0.0.0, `WEB_BASE_URL`, `http://localhost:3000` | HTTP |
+| `LOG_LEVEL` | `info` | pino log level |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:4000/api` | Where the browser reaches the API |
+| `PLATFORM_API_URL`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_AUTH_TOKEN` | see [MCP](#drive-it-from-claude-mcp) | MCP server |
+
+---
+
+## System architecture
+
+### Deployed services
 
 ```mermaid
 flowchart LR
-  subgraph web["apps/web (Next.js 15)"]
-    CC["Recruiter & Client<br/>Command Center"]
-    CX["Candidate Experience<br/>Simulator"]
+  user(["Recruiter / client"]) --> web
+  cand(["Candidate"]) --> web
+  claude(["Claude Desktop / Code"]) -- "MCP (stdio / HTTP)" --> mcp
+  web["web<br/>Next.js 15"] -- "REST /api" --> api
+  mcp["mcp<br/>19 tools"] -- "REST /api" --> api
+  subgraph backend["apps/api (one image)"]
+    api["api<br/>Fastify, HTTP only<br/>+ outbox relay"]
+    wp["worker-pipeline<br/>onboarding, sourcing,<br/>matching, client-feedback<br/>+ outbox relay"]
+    wr["worker-realtime<br/>outreach, interview<br/>+ outbox relay"]
   end
-  subgraph api["apps/api (Fastify)"]
-    CORE["core/<br/>container · server · workers<br/>observability · seed"]
-    subgraph features["features/* (isolated nests)"]
-      ON[onboarding]
-      SO[sourcing]
-      MA[matching]
-      OU[outreach]
-      IN[interview]
-      CF[client-feedback]
-    end
-  end
-  SH["packages/shared<br/>BaseAgent · LLMProvider · QueuePrimitive<br/>EventBus · StateMachine · PIIRedactor · AuditLogger"]
-  PG[("PostgreSQL + pgvector")]
-  RD[("Redis / BullMQ")]
-  LLM{{"Anthropic / OpenAI / Mock"}}
-
-  CC -- "HTTP /api" --> CORE
-  CX -- "HTTP /api" --> CORE
-  CORE --> features
-  features --> SH
-  features -- "Prisma (scoped repos)" --> PG
-  SH -- "queues + events" --> RD
-  SH --> LLM
+  pg[("Postgres + pgvector<br/>state, OutboxEvent,<br/>AgentRun, AuditLog, DeadLetter")]
+  rd[("Redis AOF<br/>BullMQ queues +<br/>domain-events.*")]
+  gw{{"LLM gateway<br/>routing, retries, breaker,<br/>fallback, limits, budget"}}
+  llm(["Anthropic / OpenAI<br/>(or mock)"])
+  api --> pg
+  wp --> pg
+  wr --> pg
+  api -- "relay publishes" --> rd
+  rd -- "jobs + deliveries" --> wp
+  rd -- "jobs + deliveries" --> wr
+  api --> gw
+  wp --> gw
+  wr --> gw
+  gw --> llm
 ```
 
-### Feature boundaries
+In the local demo, all of this runs in **one Node process**: memory repositories, memory queues, the relay and the
+workers. The code paths are the same; only the drivers change (`DATA_DRIVER`, `QUEUE_DRIVER`).
 
-Features **never import each other**. They integrate only through persisted state and domain events/queues.
-`test/architecture.test.ts` enforces these rules on every `npm test`:
+### One candidate, end to end
 
 ```mermaid
-flowchart TB
-  subgraph allowed["Allowed imports"]
-    F1["features/X/**"] --> C["core/contracts.ts<br/>(types, enums, events, queue names)"]
-    F1 --> S["@platform/shared"]
-    F1 --> OWN["features/X/** (own files)"]
-    ROOT["core/server.ts · workers.ts · container.ts · test/**"] --> IDX["features/*/index.ts"]
-  end
-  subgraph forbidden["Forbidden (fails the architecture test)"]
-    FX["features/matching"] -. ✗ .-> FY["features/sourcing"]
-    SHX["packages/shared"] -. ✗ .-> APPS["apps/*"]
-    WEB["apps/web"] -. ✗ .-> APISRC["apps/api source"]
-    FZ["features/X"] -. ✗ .-> CI["core internals (server, container…)"]
-  end
+sequenceDiagram
+  autonumber
+  actor R as Recruiter
+  participant API as API (routes)
+  participant DB as Postgres
+  participant OB as Outbox relay
+  participant Q as Redis queues
+  participant W as Workers (agents)
+  actor C as Candidate
+  R->>API: POST /jobs (JD)
+  API->>API: OnboardingAgent decomposes the JD (in the request)
+  API->>DB: Job ACTIVE_SOURCING + OutboxEvent JOB_ONBOARDED (one transaction)
+  OB->>Q: publish JOB_ONBOARDED
+  Q->>W: sourcing threshold reached -> ScreeningSourcingAgent batch
+  W->>DB: SourcedCandidates + OutboxEvent SOURCING_BATCH_COMPLETED
+  OB->>Q: publish
+  Q->>W: MatchingAgent (redact -> score -> verify evidence)
+  W->>DB: JobMatch PENDING_HITL_APPROVAL
+  R->>API: POST /matches/:id/approve (gate 1)
+  API->>DB: approvedBy + OutboxEvent OUTREACH_APPROVED
+  OB->>Q: publish
+  Q->>W: ReachoutAgent composes email -> OUTREACH_SENT
+  C->>API: reply / book slot -> ACKNOWLEDGED -> SLOT_SELECTED
+  C->>API: interview turns (LiveInterviewAgent answers each turn in the request)
+  API->>DB: SCORED + OutboxEvent INTERVIEW_SCORED
+  OB->>Q: publish
+  Q->>W: ClientFeedbackAgent brief -> PENDING_SIGNOFF
+  R->>API: POST /reports/:id/signoff (gate 2) -> CLIENT_NOTIFIED
+  R->>API: POST /reports/:id/decision -> HIRED
 ```
 
-Each nest has the same layout: `domain/` (feature-local DTOs and adapters re-declared from shared rows), `agent/`,
-`workers/`, `repository/` (a Prisma implementation and an in-memory implementation behind one interface) and `api/`.
-When two features need the same DTO (for example a candidate profile or job criteria), each declares its own copy
-in its `domain/` folder.
-
----
-
-## The 6-agent pipeline
-
-| # | Agent | Feature | Trigger | Does | Output |
-|---|---|---|---|---|---|
-| 1 | `OnboardingAgent` | onboarding | `POST /jobs` | Structured tool call decomposes the JD: boolean queries, target titles, must/nice-to-have skills, min years, location/remote rule, weighted rubric, summary; then embeds it (1536-d) | Job `ACTIVE_SOURCING`, `JOB_ONBOARDED` |
-| 2 | `ScreeningSourcingAgent` | sourcing | cron (`SOURCING_CRON_EVERY_MS`), batch threshold (`SOURCING_BATCH_THRESHOLD` onboarded jobs), manual "Run Batch Now" | Query plan per job, searches the `RecruitmentSourceAdapter`s (LinkedIn / GitHub / Open-Web simulators over a 25-profile talent pool, plus an optional live web/API hook), screens, dedupes | `SourcedCandidate` rows tagged with `batchId` and provenance, `SOURCING_BATCH_COMPLETED` |
-| 3 | `MatchingAgent` | matching | `SOURCING_BATCH_COMPLETED` | **PII redaction first**, then a hybrid score: vector similarity, hard constraints and LLM rubric evaluation with verified verbatim evidence. Verdict `STRONG_MATCH / BORDERLINE / REJECT` with fairness audit notes | `PENDING_HITL_APPROVAL` (HITL gate 1) |
-| 4 | `ReachoutAgent` | outreach | `OUTREACH_APPROVED`, `CANDIDATE_REPLIED` | 4A: personalised email in the Candidate Inbox. 4B: classifies replies (`POSITIVE_ACK / DECLINE / QUESTION`), sends a time-bound `/schedule/:token` link, books the slot | `OUTREACH_SENT → ACKNOWLEDGED → SLOT_SELECTED` |
-| 5 | `LiveInterviewAgent` | interview | candidate opens `/interview/:token` | Adaptive 6–8 turn chat: probes vague answers, steps up on strong ones, targets must-haves and matcher gaps, tracks integrity signals; calibrated **Caliber Score** (0–100) over Technical Depth, Problem Solving, Communication and Role Fit | `SCORED`, `INTERVIEW_SCORED` |
-| 6 | `ClientFeedbackAgent` | client-feedback | `INTERVIEW_SCORED` | Executive Client Brief: blind match score, caliber score, verified transcript highlights, risks, recommendation (`ADVANCE_TO_FINAL / HOLD / DO_NOT_ADVANCE`), audit trail | Client portal, `CLIENT_NOTIFIED` (after HITL gate 2), then `HIRED / REJECTED` |
-
-The interview runs through an `InterviewModalityAdapter` (chat today; voice and WebRTC video adapters are stubbed)
-so other modalities can plug in later.
-
-### State machines
-
-```mermaid
-stateDiagram-v2
-  direction LR
-  state "Job" as J {
-    [*] --> DRAFT
-    DRAFT --> ACTIVE_SOURCING: OnboardingAgent
-    ACTIVE_SOURCING --> PAUSED
-    PAUSED --> ACTIVE_SOURCING
-    ACTIVE_SOURCING --> CLOSED
-    PAUSED --> CLOSED
-  }
-```
+### The match state machine
 
 ```mermaid
 stateDiagram-v2
   direction LR
   [*] --> SOURCED: sourcing batch
-  SOURCED --> MATCHED: MatchingAgent
-  SOURCED --> REJECTED: hard constraint fail
-  MATCHED --> PENDING_HITL_APPROVAL
-  MATCHED --> REJECTED: below threshold
-  PENDING_HITL_APPROVAL --> OUTREACH_SENT: HITL gate 1 approve + email sent
-  PENDING_HITL_APPROVAL --> REJECTED: recruiter reject
+  SOURCED --> MATCHED: MatchingAgent scored
+  SOURCED --> REJECTED: hard constraint failed
+  MATCHED --> PENDING_HITL_APPROVAL: STRONG_MATCH / BORDERLINE
+  MATCHED --> REJECTED: REJECT verdict
+  PENDING_HITL_APPROVAL --> OUTREACH_SENT: gate 1 approved + email sent
+  PENDING_HITL_APPROVAL --> REJECTED: recruiter rejects
   OUTREACH_SENT --> ACKNOWLEDGED: POSITIVE_ACK
   OUTREACH_SENT --> REJECTED: DECLINE
   ACKNOWLEDGED --> SLOT_SELECTED: slot booked
   ACKNOWLEDGED --> REJECTED: DECLINE
-  SLOT_SELECTED --> INTERVIEW_IN_PROGRESS: /start
+  SLOT_SELECTED --> INTERVIEW_IN_PROGRESS: interview started
   INTERVIEW_IN_PROGRESS --> SCORED: caliber score
-  SCORED --> CLIENT_NOTIFIED: brief delivered (HITL gate 2)
+  SCORED --> CLIENT_NOTIFIED: brief delivered (gate 2)
   SCORED --> REJECTED
   CLIENT_NOTIFIED --> HIRED: client decision
   CLIENT_NOTIFIED --> REJECTED: client decision
 ```
 
-Every transition belongs to exactly one feature (see [docs/CONTRACTS.md](docs/CONTRACTS.md) §4) and is applied as a
-compare-and-set (`UPDATE … WHERE state = from`) through a `StateMachine` built from the shared transition table.
+Jobs have their own small machine: `DRAFT → ACTIVE_SOURCING ⇄ PAUSED → CLOSED`. Every match transition has exactly
+**one owning feature** (`MATCH_OWNERSHIP` in `core/contracts.ts`) and goes through `transitionMatch()`, which checks the
+transition table and the owner, applies a compare-and-set (`UPDATE … WHERE state = from`), and writes the audit row and
+outbox events **in the same transaction**.
 
 ### Events and queues
 
-| Event | Payload | Publisher → consumer | Queue job id (idempotency key) |
+| Event | Payload | Publisher → consumer | Work queue job id (idempotency key) |
 |---|---|---|---|
 | `JOB_ONBOARDED` | `{jobId}` | onboarding → sourcing (threshold counter) | – |
 | `SOURCING_BATCH_COMPLETED` | `{batchId, jobIds, sourcedCandidateIds}` | sourcing → matching | `source:{batchId}`, `match:{jobId}:{candidateId}` |
 | `MATCH_PENDING_APPROVAL` | `{matchId, jobId, candidateId}` | matching → UI / audit | – |
 | `OUTREACH_APPROVED` | `{matchId}` | matching (approve route) → outreach | `outreach:{matchId}:initial` |
 | `CANDIDATE_REPLIED` | `{threadId, messageId}` | outreach route → outreach worker | `reply:{messageId}`, `slotlink:{matchId}` |
-| `INTERVIEW_SLOT_SELECTED` | `{matchId, slotId, interviewToken}` | outreach → interview | – |
+| `INTERVIEW_SLOT_SELECTED` | `{matchId, slotId, interviewToken}` | outreach → interview (pre-warm) | – |
 | `INTERVIEW_SCORED` | `{matchId, sessionId}` | interview → client-feedback | `report:{matchId}` |
 | `CLIENT_REPORT_DELIVERED` | `{matchId, reportId}` | client-feedback → UI / audit | – |
 
-Queues: `onboarding`, `sourcing` (plus the repeatable `sourcing-cron`), `matching`, `outreach`, `interview`,
-`client-feedback`, and the internal `domain-events` queue that carries the EventBus.
+Work queues: `onboarding`, `sourcing` (+ repeatable `sourcing-cron`), `matching`, `outreach`, `interview`,
+`client-feedback`. The event bus uses `domain-events` plus one delivery queue per subscriber
+(`domain-events.matching:enqueue-pairs`, …), so a slow or failing subscriber retries on its own.
 
----
+### Data model
 
-## Guardrails
-
-### HITL gates
-- **Gate 1 (before any contact):** matched candidates wait in `PENDING_HITL_APPROVAL`. The recruiter reviews the
-  blind evidence in `/approvals`: redacted profile, rubric scores, verified quotes, hard constraints and the fairness
-  audit. They then approve (`POST /matches/:id/approve`) or reject with a reason, and the decision is audit-logged.
-  Approving records the decision only; the state moves to `OUTREACH_SENT` once the email is actually sent.
-- **Gate 2 (before the client sees a brief):** when enabled (`HITL_GATE2_ENABLED`, toggle in `/reports` →
-  `PUT /settings/hitl`), each brief waits in `PENDING_SIGNOFF` until a recruiter signs off. When disabled, briefs are
-  delivered immediately.
-
-### Bias and PII
-`PIIRedactor` strips names, emails, phones, URLs/photos, pronouns, age/DOB and addresses before any embedding or LLM
-call. Matching also withholds institution names and graduation years, which act as prestige and age proxies. The
-LLM-input hash, redaction summary and proxy warnings are stored in `fairnessNotes`. Match views stay blind in the
-UI, and a test spies on the LLM provider to prove that no PII reaches it.
-
-### Observability
-Every agent run writes an `AgentRun` row: `agent_name, feature_name, batch_id, job_id, candidate_id, match_id,
-tool_calls_json, tokens_used, latency_ms, status, error, model, input, output`. You can inspect runs with
-`GET /api/agent-runs?jobId=&candidateId=&batchId=&matchId=` and in the **Agent Execution Trace Drawer** in the UI.
-State changes and human decisions go to `AuditLog` (`GET /api/audit-logs?entityId=`), and each client report
-embeds its full audit trail. `GET /api/pipeline/summary` returns counts per state.
-
-### Idempotency
-- Deterministic queue job ids (table above) work in both the BullMQ driver and the memory driver.
-- Outbound messages have unique idempotency keys (`initial`, `slotlink`, `confirmation`, …).
-- Every state change is a compare-and-set.
-
-As a result, re-running a batch, replaying an event, double-clicking approve or sending a duplicate reply webhook
-never emails a candidate twice and never creates a second match or report. `test/outreach-state-machine.test.ts`
-and `test/batch-sourcing-matching.test.ts` cover these cases.
-
----
-
-## Running it
-
-### Option A: Docker Compose (Postgres + pgvector, Redis, API, Web)
-
-```bash
-cp .env.example .env            # optional: set MOCK_LLM_MODE=false + ANTHROPIC_API_KEY for real LLM calls
-docker compose up --build
-```
-
-On start, the API container runs `prisma db push` (pgvector is enabled by `infra/postgres/init.sql` and the schema),
-then the idempotent seed (`SEED_ON_START=true`), then the API with BullMQ workers in-process. Open
-http://localhost:3000; the API is at http://localhost:4000/api.
-
-### Option B: no Docker (everything in memory)
-
-```bash
-npm install
-# terminal 1 - API on :4000, auto-seeds the demo and prints the demo links/tokens
-DATA_DRIVER=memory QUEUE_DRIVER=memory MOCK_LLM_MODE=true npm run dev:api
-# terminal 2 - web on :3000
-npm run dev:web
-```
-
-(On Windows PowerShell, set the env vars first: `$env:DATA_DRIVER='memory'; $env:QUEUE_DRIVER='memory'; $env:MOCK_LLM_MODE='true'`.)
-Memory mode starts empty on every boot, so `SEED_ON_BOOT` defaults to true and seeds the same demo data through the
-real pipeline.
-
-### Seeding Postgres
-
-```bash
-npm run db:push        # sync the Prisma schema
-npm run seed           # idempotent; `npm run seed -- --force` seeds another round
-```
-
-The seed (`apps/api/src/core/seed/seed-platform.ts`) goes through the public API and event bus, not hand-written
-rows. It creates:
-- **3 active jobs** (Senior Backend Engineer at Acme Payments, Machine Learning Engineer at Lumen Health, Frontend
-  Engineer at Northwind Commerce), each onboarded by the OnboardingAgent with real criteria, rubric and embedding.
-  The third `JOB_ONBOARDED` trips the batch threshold.
-- **a THRESHOLD sourcing batch** over the **25-profile talent pool** in the sourcing simulators
-  (`features/sourcing/domain/talent-pool.fixture.ts`), followed by blind matching with about 10 candidates left
-  awaiting HITL approval.
-- **mid-pipeline candidates**, one per stage:
-  - `OUTREACH_SENT`: an inbox thread waiting for a reply
-  - `ACKNOWLEDGED`: a live `/schedule/:token` link
-  - `SLOT_SELECTED`: a live `/interview/:token`
-  - `SCORED`: a completed interview with a client brief awaiting gate 2 sign-off
-
-The seed prints the tokens and URLs when it finishes.
-
-### Environment variables
-
-| Variable | Default | Purpose |
+| Model | Owner | Holds |
 |---|---|---|
-| `DATA_DRIVER` | `prisma` if `DATABASE_URL` is set, else `memory` | Repository implementation |
-| `DATABASE_URL` | – | PostgreSQL (with pgvector) |
-| `QUEUE_DRIVER` | `memory` | `bullmq` (Redis) or in-process `memory` |
-| `REDIS_URL` | `redis://localhost:6379` | BullMQ connection |
-| `RUN_WORKERS` | `true` | Run feature workers inside the API process (always on for memory queues) |
-| `MOCK_LLM_MODE` | `true` | Deterministic `MockLLMProvider` (no keys, no network) |
-| `LLM_PROVIDER` | `anthropic` | `anthropic` or `openai` when mock mode is off |
-| `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | – / `claude-sonnet-5-5` | Real Anthropic calls |
-| `OPENAI_API_KEY` / `OPENAI_MODEL` | – / `gpt-4o-mini` | Real OpenAI calls |
-| `SOURCING_CRON_EVERY_MS` | `300000` | Repeatable sourcing cron |
-| `SOURCING_BATCH_THRESHOLD` | `3` | `JOB_ONBOARDED` events that trigger a batch |
-| `SOURCING_LIVE_WEB_ENABLED` / `_ENDPOINT` / `_API_KEY` | `false` | Optional live web/API sourcing adapter (`POST {query, keywords…}` → `{profiles}`) |
-| `SCHEDULE_LINK_TTL_HOURS` | `72` | Slot-link expiry |
-| `HITL_GATE2_ENABLED` | `true` | Default for the gate 2 toggle (the UI setting overrides it) |
-| `SEED_ON_BOOT` | `true` in memory mode | Seed the demo when the API starts |
-| `API_PORT` / `API_HOST` / `CORS_ORIGINS` | `4000` / `0.0.0.0` / `WEB_BASE_URL` | HTTP |
-| `WEB_BASE_URL` | `http://localhost:3000` | Used to build links in emails |
-| `NEXT_PUBLIC_API_URL` | `http://localhost:4000/api` | Where the browser reaches the API (`/api` is appended if missing) |
-
-### Real LLM mode
-
-Set `MOCK_LLM_MODE=false`, `LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=…` (default model `claude-sonnet-5-5`;
-override it with `ANTHROPIC_MODEL`). OpenAI works the same way through `LLM_PROVIDER=openai`. Every agent uses forced
-structured tool calls validated by Zod. Deterministic guardrails sit around the model:
-- rubric evidence must be a verbatim substring of the redacted profile
-- the turn budget and difficulty are clamped
-- unsupported interview scores are capped
-- integrity penalties are always applied
-
-These guardrails keep the output safe when the model misbehaves. If a provider is unavailable, the API logs the
-reason and falls back to the mock.
+| `Job` | onboarding | Raw JD, constraints, decomposed criteria, rubric, boolean queries, `vector(1536)` embedding |
+| `SourcingBatch`, `SourcedCandidate` | sourcing | Batch trigger (CRON / THRESHOLD / MANUAL), profiles with provenance, embedding |
+| `JobMatch` | matching → outreach → interview → client-feedback | The candidate-for-job folder: state, verdict, scores, verified evidence, fairness notes, redacted profile, approvals |
+| `OutreachThread`, `OutreachMessage` | outreach | Emails, replies with classified intent, schedule token + expiry |
+| `InterviewSlot`, `InterviewSession`, `InterviewMessage` | outreach (slots), interview | Bookings, interview token, transcript, caliber score + breakdown, integrity signals |
+| `ClientReport` | client-feedback | Brief, recommendation, sign-off, delivery, decision |
+| `AgentRun`, `AuditLog` | core | Trace of every agent run (tools, tokens, latency, model, input/output) and every state change / human decision |
+| `OutboxEvent`, `DeadLetter` | core | Transactional outbox and permanently failed queue jobs |
+| `AppSetting` | core | Gate 2 toggle, sourcing threshold counter |
 
 ---
 
-## Demo walkthrough
+## Code architecture
 
-1. **Dashboard** (`/`): pipeline counts by state, recent agent runs, and **Run Batch Sourcing Now**.
-2. **Onboard a job** (`/jobs/new` → `/jobs/:id`): paste a JD and watch the OnboardingAgent's boolean queries,
-   skills, weighted rubric and embedding. Pause, resume or close the job with the state controls.
-3. **Sourcing** (`/sourcing`, `/sourcing/:id`): batches by trigger (CRON / THRESHOLD / MANUAL), each staged profile
-   with its provenance (adapter, query, source URL, confidence).
-4. **HITL gate 1** (`/approvals`): blind review of the redacted profile with cited quotes highlighted, rubric bars,
-   hard constraints and the fairness audit. Click **Approve for Outreach**.
-5. **Candidate inbox** (`/candidate/inbox`): the personalised email arrives. Click **Simulate reply → Positive**
-   (or type a reply) and the ReachoutAgent classifies it and sends the slot link.
-6. **Slot picker** (`/schedule/:token`): pick a time (with an expiry countdown; expired links show 410). You get the
-   interview link.
-7. **Interview room** (`/interview/:token`): a 6–8 turn adaptive chat with a *Turn x / N* counter.
-8. **Reports** (`/reports`, `/reports/:id`): the caliber gauge, dimension bars, risks, verified transcript highlights
-   and the audit trail across all agents. **Sign off & deliver** (gate 2), then record **Hired / Rejected**. Toggle
-   gate 2 on the reports page.
-9. Open the **trace drawer** anywhere to see each agent run's tool calls, tokens, latency and status.
+```text
+.
+├── apps/
+│   ├── api/                        Fastify + Prisma + BullMQ
+│   │   ├── prisma/                 schema.prisma (15 models), seed.ts
+│   │   ├── src/main.ts             HTTP entrypoint (+ in-process workers when RUN_WORKERS) + outbox relay
+│   │   ├── src/worker.ts           worker entrypoint (no HTTP): WORKER_FEATURES + outbox relay
+│   │   ├── src/core/               composition root, NOT a feature
+│   │   │   ├── contracts.ts        enums, transition tables, ownership, events, queues, Outbox, transitionMatch
+│   │   │   ├── config.ts           env → AppConfig (incl. agent → LLM purpose routes)
+│   │   │   ├── container.ts        builds the FeatureContext (drivers, LLM gateway, bus, loggers, readiness)
+│   │   │   ├── server.ts           Fastify, error mapping, correlation ids, mounts every feature under /api
+│   │   │   ├── workers.ts          registers WORKER_FEATURES' workers, declares the rest
+│   │   │   ├── outbox/             relay: OutboxEvent → EventBus
+│   │   │   ├── observability/      /health, /ready, /agent-runs, /audit-logs, /pipeline/summary
+│   │   │   └── seed/               demo seed through the public API
+│   │   ├── src/features/<name>/    onboarding · sourcing · matching · outreach · interview · client-feedback
+│   │   │   ├── domain/             feature-local DTOs, rules, scoring (pure, unit-tested)
+│   │   │   ├── agent/              the agent (BaseAgent subclass), prompts, tool schemas, mock handlers
+│   │   │   ├── workers/            event subscriptions + queue processors
+│   │   │   ├── repository/         one interface, Prisma + in-memory implementations
+│   │   │   ├── api/                routes
+│   │   │   └── index.ts            createXFeature(): FeatureModule (the only public entry)
+│   │   └── test/                   cross-feature suites
+│   ├── web/                        Next.js 15 App Router, Tailwind, shadcn/ui, react-query
+│   └── mcp/                        MCP server (stdio + Streamable HTTP), REST client only
+├── packages/shared/                domain-agnostic primitives (no imports from apps/*)
+│   └── src/  agent.ts tools.ts llm/ queue/ event-bus.ts state-machine.ts pii-redactor.ts correlation.ts logging.ts …
+├── scripts/smoke.ts                live HTTP smoke test
+├── docker-compose.yml  infra/postgres/init.sql  .env.example  docs/CONTRACTS.md  plan.md
+```
+
+### The pattern: feature nests over shared primitives
+
+- **`packages/shared`** contains reusable building blocks that know nothing about recruiting: `BaseAgent` (wraps every
+  run with timing, token counting, tool-call capture and AgentRun logging), `ToolRegistry`/`defineTool` (Zod-typed
+  structured output), the LLM providers + gateway, `QueuePrimitive` (BullMQ and memory drivers with the same jobId
+  dedupe semantics), `EventBus`, `StateMachine`, `PIIRedactor`, correlation context, error types.
+- **`apps/api/src/core`** is the composition root and holds the cross-feature *contracts*: state enums and transition
+  tables, ownership, event names and payloads, queue names, idempotency keys, the outbox, and `transitionMatch`. It
+  wires drivers together. It contains no business logic.
+- **`apps/api/src/features/*`** are six self-contained nests, one per agent. Each has the same five folders and one
+  `index.ts` that returns `{ name, registerRoutes, registerWorkers }`.
+
+### Boundary rules (enforced by a test)
+
+| Rule | Why |
+|---|---|
+| A feature never imports another feature | Features can be built, tested and deployed independently |
+| A feature imports from core only `core/contracts` | Features depend on contracts, not on wiring |
+| Only `core/server.ts`, `core/workers.ts`, `core/container.ts` (and tests) import feature `index.ts` files | One composition root |
+| `packages/shared` never imports from `apps/*`; `apps/web` and `apps/mcp` never import API source | Shared stays generic; clients use HTTP only |
+
+`apps/api/test/architecture.test.ts` parses every import in the repo on each `npm test`, fails with a list of
+violations, and includes a self-test proving the detector catches each rule. `apps/mcp/test/boundaries.test.ts` does
+the same for the MCP server. When two features need the same shape (a candidate profile, job criteria), each declares
+its own DTO in `domain/` (see the trade-offs table).
+
+---
+
+## The six agents
+
+Every agent extends `BaseAgent`, gets its output through a **forced, Zod-validated tool call**, and is wrapped by
+deterministic code that the model cannot override.
+
+### 1. OnboardingAgent (`features/onboarding`)
+- **Input:** `POST /jobs` with title, client, raw JD, constraints (location, remote, min years, salary range).
+- **Does:** decomposes the JD with the `decompose_job_description` tool: boolean search queries, target titles,
+  must-have and nice-to-have skills, min years, location/remote rule, a weighted rubric and a summary. Normalises the
+  rubric weights to sum to 1 and embeds the role (1536-d).
+- **Output:** Job `ACTIVE_SOURCING` + `JOB_ONBOARDED`. On LLM failure the job stays `DRAFT` with `onboardingError`
+  (retry: `POST /jobs/:id/onboard`).
+- **Guardrails:** Zod schema, rubric normalisation, state machine.
+
+### 2. ScreeningSourcingAgent (`features/sourcing`)
+- **Input:** a batch: cron (every `SOURCING_CRON_EVERY_MS`), threshold (every `SOURCING_BATCH_THRESHOLD` onboarded
+  jobs) or manual (`POST /sourcing/batches/run`).
+- **Does:** plans per-channel queries (`plan_source_queries`), fans out to `RecruitmentSourceAdapter`s (LinkedIn,
+  GitHub and Open-Web simulators over a 25-profile fictional talent pool, plus an optional live web/API adapter),
+  de-duplicates people across channels, drops obvious non-fits, and never re-sources the same person for the same job.
+- **Output:** `SourcedCandidate` rows with provenance (adapter, query, URL, confidence) + `SOURCING_BATCH_COMPLETED`.
+
+### 3. MatchingAgent (`features/matching`)
+- **Input:** `SOURCING_BATCH_COMPLETED` → one queue job per (job, candidate) pair.
+- **Does:** **redacts PII first** (names, contacts, links/photos, pronouns, age/DOB, address, *institution names and
+  graduation years*), checks hard constraints in code, then asks the model to score each rubric criterion 0-5 with
+  verbatim quotes.
+- **Scoring** (`matching/domain/scoring.ts`):
+
+  ```text
+  overall = 100 × (0.60 × rubricScore + 0.25 × similarityScore + 0.15 × mustHaveCoverage)
+    rubricScore      = Σ weightᵢ × scoreᵢ / 5
+    similarityScore  = clamp((cosine − 0.05) / (0.55 − 0.05), 0, 1)
+    mustHaveCoverage = matched must-haves / total must-haves
+  verdict: any hard constraint failed → REJECT; overall ≥ 70 → STRONG_MATCH; ≥ 50 → BORDERLINE; else REJECT
+  ```
+- **Output:** STRONG_MATCH / BORDERLINE → `PENDING_HITL_APPROVAL` (gate 1); REJECT → `REJECTED`.
+- **Guardrails:** every quoted piece of evidence must appear **verbatim** in the redacted profile (case- and
+  whitespace-insensitive) or it is dropped. A criterion scored high with no verified quote is capped. Fairness notes
+  record what was withheld and why. A test spies on the LLM provider to prove no PII reaches it.
+
+### 4. ReachoutAgent (`features/outreach`)
+- **Input:** `OUTREACH_APPROVED` (after gate 1) and `CANDIDATE_REPLIED`.
+- **Does:** (4A) composes a personalised email grounded in the verified evidence; (4B) classifies replies as
+  `POSITIVE_ACK / DECLINE / QUESTION` with a confidence, answers questions, and sends a time-limited `/schedule/:token`
+  link; books the slot and issues the interview token.
+- **Output:** `OUTREACH_SENT → ACKNOWLEDGED → SLOT_SELECTED` (or `REJECTED` on decline) + `INTERVIEW_SLOT_SELECTED`.
+- **Guardrails:** idempotency keys per message (`initial`, `slotlink`, `confirmation`, …), so a double approve,
+  replayed event or duplicate webhook never emails twice. Expired links return 410, double bookings 409.
+
+### 5. LiveInterviewAgent (`features/interview`)
+- **Input:** the candidate opens `/interview/:token`.
+- **Does:** plans a 6-8 turn interview around the must-haves and the matcher's gaps. Each turn, deterministic code
+  scores the answer's depth/vagueness and detects integrity signals (contradictions across turns, pasted boilerplate, implausibly fast
+  answers, duplicates, buzzword-only answers); the model
+  then chooses PROBE (vague), STEP_UP (strong) or NEW_TOPIC and writes the next question. An
+  `InterviewModalityAdapter` isolates the channel (chat implemented; voice / video stubs).
+- **Scoring** (`interview/domain/scoring.ts`):
+
+  ```text
+  weighted = 0.35 × TechnicalDepth + 0.25 × ProblemSolving + 0.20 × Communication + 0.20 × RoleFit   (each 0-100)
+  penalty  = min(25, Σ integrity flags: HIGH 10 / MEDIUM 5 / LOW 2)
+  caliber  = round(clamp(weighted − penalty, 0, 100))
+  ```
+- **Guardrails:** turn budget and difficulty are clamped. Evidence quotes must come from the candidate's own
+  transcript. A dimension above 60 without verified evidence is capped at 60. The model can add integrity flags but
+  never remove the deterministic ones.
+
+### 6. ClientFeedbackAgent (`features/client-feedback`)
+- **Input:** `INTERVIEW_SCORED`.
+- **Does:** writes the Executive Client Brief: headline, blind match score, caliber score, verified transcript
+  highlights, strengths, risks, recommendation, and the full audit trail across all agents.
+- **Policy** (`client-feedback/domain/policy.ts`): `composite = 0.4 × matchScore + 0.6 × caliber`.
+  `DO_NOT_ADVANCE` if the match verdict was REJECT, caliber < 55 or ≥ 3 red flags; `ADVANCE_TO_FINAL` if caliber ≥ 75,
+  composite ≥ 70 and ≤ 1 red flag; otherwise `HOLD`. The model may be *more cautious* than the policy, never more
+  favourable.
+- **Output:** report `PENDING_SIGNOFF` (gate 2 on) or delivered → `CLIENT_NOTIFIED`, then `HIRED / REJECTED`.
+
+---
+
+## Reliability, safety & observability
+
+| Concern | Mechanism | Where |
+|---|---|---|
+| **Lost events** | **Transactional outbox**: events are written as `OutboxEvent` rows in the same transaction as the state change; a relay publishes them (Postgres: `FOR UPDATE SKIP LOCKED`, so many relays are safe), retries with backoff, and marks rows `FAILED` after 10 attempts | `core/contracts.ts` (`Outbox`, `transitionMatch`), `core/outbox/relay.ts` |
+| **Duplicate work** | Deterministic queue job ids (`match:{jobId}:{candidateId}`, `outreach:{matchId}:initial`, …) in both queue drivers; event idempotency keys; per-message idempotency keys; compare-and-set state changes | `core/contracts.ts` `IDEMPOTENCY` |
+| **Retries / DLQ** | Each subscriber has its own delivery queue: 5 attempts with exponential backoff, the error is rethrown (never swallowed), and after the last attempt a `DeadLetter` row is written. Work that arrives too early throws `NotReadyError` and is retried rather than skipped | `packages/shared/src/event-bus.ts`, `core/container.ts` |
+| **Ownership** | `MATCH_OWNERSHIP` + `transitionMatch()` reject illegal (409) and unowned (403) transitions before writing anything | `core/contracts.ts` |
+| **Human in the loop** | Gate 1 before any contact; gate 2 before the client sees a brief (toggle). Both are audit-logged with the recruiter's identity | matching, client-feedback |
+| **PII & bias** | `PIIRedactor` before every embedding/LLM call; prestige and age proxies withheld; blind match views (no name/contact) in UI, API and MCP | `packages/shared/src/pii-redactor.ts`, `matching/domain/redaction.ts` |
+| **Hallucinated evidence** | Verbatim-quote verification in matching, interview and brief; unsupported high scores capped; deterministic recommendation policy | `*/domain/scoring.ts`, `client-feedback/domain/policy.ts` |
+| **LLM failures & cost** | **LLM gateway**: per-call timeouts, retries with jitter (honours `retry-after`), per-provider circuit breaker, provider fallback, RPM/in-flight limits, daily USD/token budget, prompt caching, `REFUSAL` / `TRUNCATED` handling, strong vs cheap routing | `packages/shared/src/llm/gateway.ts` |
+| **Tracing** | `x-correlation-id` (or a generated one) is echoed on responses and carried through outbox rows, events, queue jobs, `AgentRun` and `AuditLog` (`?correlationId=` filters). Structured pino logs carry it too | `server.ts`, `packages/shared/src/correlation.ts` |
+| **Agent trace** | Every agent run writes an `AgentRun` row (tool calls, tokens, latency, model, input, output, status, error). The UI's **trace drawer** shows them by job, batch, match or candidate | `GET /api/agent-runs`, `apps/web/components/trace-drawer.tsx` |
+| **Health** | `GET /api/health` = liveness; `GET /api/ready` = pings Postgres + Redis and reports the LLM gateway's circuit state (503 when not ready; used by the Compose healthcheck) | `core/observability/routes.ts` |
+
+---
+
+## Architecture decisions & trade-offs
+
+| Decision | Why | Trade-off / cost | At scale we would… |
+|---|---|---|---|
+| Monorepo with **isolated feature nests**; features re-declare the DTOs they need instead of sharing a domain package | Each agent can change without breaking the others; the boundary is enforced by a test, not by goodwill | Duplicated DTO definitions that can drift; contracts live in one `core/contracts.ts` | Generate DTOs from a schema registry / OpenAPI and add contract tests per consumer |
+| **Shared Postgres as the integration surface** (read anything, write only what you own) | One transaction can cover state + audit + outbox; simple to run and to query for reporting | Tables are a shared contract, so schema changes need coordination; there is no physical isolation | Split write ownership into schemas/services, expose read models, keep the outbox per service |
+| **Outbox + Redis/BullMQ** instead of Kafka | Exactly the guarantees needed (atomic publish, retries, delays, cron, per-subscriber queues) with one small dependency | No long-term event log or replay from offset; Redis memory bounds the backlog | Move the bus to Kafka / Redpanda (the relay is the only publisher, so the swap is contained) and keep BullMQ for jobs |
+| **In-memory mode + dual repositories** (Prisma and in-memory behind one interface) instead of testcontainers / PGlite | Tests and the demo run anywhere in seconds with no infrastructure; same code paths above the repository | Every repository is written twice; the in-memory version can diverge from SQL semantics (locking, raw pgvector SQL) | Run the suites against PGlite or testcontainers in CI; keep memory mode for the demo only |
+| **Deterministic mock LLM** for tests and demo | Reproducible tests, offline demo, zero cost; guardrails are tested against adversarial mock output | Says nothing about real-model quality | Add an eval harness: golden JDs/profiles/transcripts, LLM-as-judge plus human review, run on prompt or model changes |
+| **pgvector inside Postgres** instead of a dedicated vector DB | One store, transactional with the rest; the talent pool is small | Exact similarity per pair, no ANN index yet | HNSW index for ANN shortlisting; consider a dedicated vector store at tens of millions of profiles |
+| **Polling** (react-query `refetchInterval`) instead of SSE/WebSockets | Simple and robust through proxies; fine for a recruiter console | Up to a few seconds of latency and some wasted requests | SSE driven by the outbox relay / event bus |
+| **API / worker split by latency class** (`worker-pipeline`, `worker-realtime`) rather than one service per feature | Interactive work (replies, interview) is isolated from heavy batches with two processes, not six | Features in one group share a process and scale together | One worker deployment per feature with autoscaling on queue depth (`WORKER_FEATURES` already supports it) |
+| **In-house LLM gateway** instead of LiteLLM / Portkey | No extra network hop or service; routing uses agent metadata; fully unit-tested | We own retries, breaker, budget and pricing tables | Adopt a managed gateway if many teams/models need central keys, quotas and analytics |
+| **MCP server via the public REST API** rather than direct DB access | Same validation, state machines, HITL rules and blind views as the UI; no second write path | An extra hop; MCP can only do what the API exposes | Keep it; add OAuth per user and scoped tokens |
+| **`prisma db push`** instead of migrations | Fast iteration on a take-home | No migration history or safe rollbacks | `prisma migrate` with reviewed SQL, expand/contract migrations |
+| **Simulators** for email and sourcing (25 fictional profiles, inbox simulator) | The demo is self-contained and never contacts real people | Adapters are not exercised against real APIs (an optional live web adapter hook exists) | Real adapters (ATS, email provider, sourcing APIs) behind the same interfaces, with rate limits and consent tracking |
+| **No authentication** in the demo | Keeps the review frictionless | Anyone with network access can act as a recruiter; candidate links rely on unguessable tokens | SSO (OIDC), roles (recruiter / client / admin), tenant isolation |
+| **Blind matching**: recruiters do not see names at gate 1 | Reduces bias at the moment of the contact decision | Recruiters can't use legitimate context (e.g. a referral) at that step | Keep blind-by-default and add an audited "reveal" action |
+| **Chat-only interview** behind an `InterviewModalityAdapter` | Ships the adaptive logic now; voice and video plug into the same port | No voice/video yet; chat is easier to game (integrity signals help but are heuristic) | Voice (STT/TTS) and WebRTC adapters, proctoring signals as integrity metadata |
+| **Strong vs cheap model routing** per purpose | Quality where it matters (extraction, scoring, drafting) and low latency/cost for classification and planning | Two models to evaluate and monitor; a cheap-tier misclassification is possible | Route on measured eval results, add confidence-based escalation to the strong tier |
 
 ---
 
 ## Testing
 
 ```bash
-npm test               # all workspaces (Vitest, infra-free: memory data + memory queues + mock LLM)
-npm run typecheck      # tsc across shared, api, web
-npm run smoke          # boots a memory-mode API and walks the whole happy path over real HTTP
-SMOKE_API_URL=http://localhost:4000/api SMOKE_WEB_URL=http://localhost:3000 npm run smoke   # against running servers, incl. web routes
+npm test                 # all workspaces (Vitest; infra-free: memory data, memory queues, mock LLM)
+npm run typecheck        # tsc across shared, api, mcp, web
+npm run build            # prisma generate + tsc (api), next build (web)
+npm run smoke            # boots its own memory-mode API on :4199 and walks the whole happy path over real HTTP
+SMOKE_API_URL=http://localhost:4000/api SMOKE_WEB_URL=http://localhost:3000 npm run smoke   # against running servers, incl. 12 web routes
 ```
 
-Cross-feature suites in `apps/api/test/` (each drives several features through `buildTestApp()` + HTTP inject + events):
+**Results at the time of writing:** 263 tests, all passing: `@platform/shared` 75 (7 files), `@platform/api` 133
+(17 files), `@platform/mcp` 55 (5 files). Smoke: 16 steps passed (17 with the web routes against `npm run dev`).
+Web production build, `prisma validate` and the MCP live check (stdio, 19 tools) also pass.
 
-| Suite | Covers |
+| Suite (`apps/api/test/`) | What it proves |
 |---|---|
-| `architecture.test.ts` | No sibling-feature imports, shared imports no apps, only the composition root imports feature indexes, web never imports API source, plus a self-test of the detector |
-| `batch-sourcing-matching.test.ts` | Cron, threshold and manual batches; batch provenance; LLM-input PII spy; verdicts, evidence and fairness; idempotent replays and re-sourcing |
-| `outreach-state-machine.test.ts` | `OUTREACH_SENT → ACKNOWLEDGED → SLOT_SELECTED`; duplicate approve and replayed events never double-email; DECLINE/QUESTION; schedule 404/410/409 |
-| `interview-client-report.test.ts` | Adaptive multi-turn interview (probe / step-up); a strong candidate scores 85–92 and a weak one ≤30; brief with gate 2 on and off; decisions |
-| `full-pipeline.e2e.test.ts` | `POST /jobs` → … → `HIRED`, visiting every state in order with all six agents traced; the demo seed |
+| `architecture.test.ts` | No feature-to-feature imports, shared is app-agnostic, a single composition root, web never imports API source; includes a self-test of the import detector |
+| `batch-sourcing-matching.test.ts` | Cron, threshold and manual batches; provenance; an LLM-input spy proving no PII reaches the model; verdicts, evidence verification, fairness notes; idempotent replays and re-sourcing |
+| `outreach-state-machine.test.ts` | `OUTREACH_SENT → ACKNOWLEDGED → SLOT_SELECTED`; duplicate approve and replayed events never double-email; DECLINE / QUESTION; schedule 404 / 410 / 409 |
+| `interview-client-report.test.ts` | Adaptive interview (probe / step-up); a strong scripted candidate scores 85-92 and a weak one ≤ 30; briefs with gate 2 on and off; decisions |
+| `full-pipeline.e2e.test.ts` | `POST /jobs` → … → `HIRED` through every state in order with all six agents traced; the demo seed |
+| `reliability.test.ts` | Outbox survives a relay failure; FAILED after max attempts; a failing subscriber retries alone and lands in the DLQ; `NotReadyError` retry; `transitionMatch` ownership, CAS and rollback; correlation id from HTTP to AgentRun/AuditLog |
+| `workers-split.test.ts` | `WORKER_FEATURES` parsing; a worker runs only its features and still fans events out to the others' queues; readiness; model/route defaults |
+| `core.test.ts` | Error mapping, config defaults, agent-run and audit endpoints, pipeline summary, fixed test clock |
 
-Each feature also has its own unit and API tests next to its code.
+Each feature also has unit and API tests next to its code (`src/features/*/**/*.test.ts`). `packages/shared` tests
+cover the queue drivers, event bus, state machine, PII redactor and the LLM gateway (retries, breaker, fallback,
+budget, routing, refusal/truncation). `apps/mcp` tests run every tool against fixtures recorded from the real API.
 
 ---
 
-## Project tree
+## Drive it from Claude (MCP)
 
-```text
-.
-├── docker-compose.yml            postgres(pgvector) · redis · api · web
-├── .env.example
-├── docs/CONTRACTS.md             cross-feature contracts (events, queues, ownership, API, scales)
-├── scripts/smoke.ts              live HTTP smoke test
-├── infra/postgres/init.sql       CREATE EXTENSION vector
-├── packages/shared/src           domain-agnostic primitives
-│   ├── agent.ts tools.ts         BaseAgent, ToolRegistry, defineTool
-│   ├── llm/                      LLMProvider, Anthropic/OpenAI/Mock providers, embed + cosine
-│   ├── queue/                    QueuePrimitive: BullMQ + memory drivers (jobId dedupe, repeat)
-│   ├── event-bus.ts state-machine.ts pii-redactor.ts logging.ts zod.ts errors.ts ids.ts
-├── apps/api
-│   ├── prisma/schema.prisma      Job, SourcingBatch, SourcedCandidate, JobMatch, OutreachThread/Message,
-│   │                             InterviewSlot/Session/Message, ClientReport, AgentRun, AuditLog, AppSetting
-│   ├── prisma/seed.ts            npm run seed
-│   ├── src/core/                 contracts · config · container · server · workers · observability/ · seed/
-│   ├── src/features/
-│   │   ├── onboarding/           OnboardingAgent       {domain,agent,workers,repository,api}
-│   │   ├── sourcing/             ScreeningSourcingAgent + RecruitmentSourceAdapters + 25-profile pool
-│   │   ├── matching/             MatchingAgent + redaction, constraints, fairness, HITL gate 1
-│   │   ├── outreach/             ReachoutAgent + inbox simulator, slot links, booking
-│   │   ├── interview/            LiveInterviewAgent + planner, analysis, calibrated scoring, modality adapters
-│   │   └── client-feedback/      ClientFeedbackAgent + policy, HITL gate 2, audit trail
-│   └── test/                     the cross-feature suites + helpers
-└── apps/web
-    ├── app/(command)/            dashboard, jobs, sourcing, approvals, reports
-    ├── app/(candidate)/          candidate/inbox, schedule/[token], interview/[token]
-    ├── components/               shadcn/ui, trace drawer, data viz
-    └── lib/                      typed API client (lib/api.ts, lib/types.ts), react-query hooks
+`apps/mcp` exposes the platform to Claude: **19 tools** (list/approve/reject matches, run sourcing, sign off reports,
+read agent traces, …), **2 resources** and **2 prompts** (`triage_approvals`, `job_status_report`). It only calls the
+public REST API, and match data stays blind. Start the API first (`npm run dev:api`).
+
+**Claude Code** (from the repo root):
+
+```bash
+claude mcp add talent-platform -e PLATFORM_API_URL=http://localhost:4000/api -- npx tsx apps/mcp/src/main.ts
 ```
+
+**Claude Desktop** (`claude_desktop_config.json`, absolute paths):
+
+```json
+{
+  "mcpServers": {
+    "talent-platform": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/TO/REPO/node_modules/tsx/dist/cli.mjs", "/ABSOLUTE/PATH/TO/REPO/apps/mcp/src/main.ts"],
+      "env": { "PLATFORM_API_URL": "http://localhost:4000/api", "MCP_RECRUITER": "you@agency.test" }
+    }
+  }
+}
+```
+
+**Over HTTP:** `MCP_TRANSPORT=http MCP_AUTH_TOKEN=change-me npm start -w @platform/mcp`, then
+`claude mcp add --transport http talent-platform http://localhost:4100/mcp --header "Authorization: Bearer change-me"`.
+Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail in
+[`apps/mcp/README.md`](apps/mcp/README.md).
+
+---
+
+## Project status
+
+### Done
+- All six agents, both HITL gates, blind matching with verified evidence, the adaptive interview, the client brief and
+  portal, the recruiter console and candidate simulator.
+- Reliability: transactional outbox, per-subscriber retries + DLQ, central ownership-checked transitions, correlation
+  ids, structured logging.
+- LLM gateway with routing, retries, breaker, fallback, limits, budget and caching.
+- API/worker split (`RUN_WORKERS`, `WORKER_FEATURES`, `src/worker.ts`), `/api/ready`, Compose topology with Redis
+  persistence, an MCP server.
+
+### Verified (on the development machine: Windows, Node 20)
+- `npm run typecheck` (4 workspaces), `npm test` (263 tests), `npm run build -w @platform/web`, `npx prisma validate`.
+- `npm run smoke` (memory mode, 16 steps) and the same smoke against `npm run dev` including 12 web routes.
+- MCP live check over stdio against a running API.
+
+### Not verified (be aware)
+- **Docker Compose stack** (Docker was not available): images, healthchecks and the multi-container worker split were
+  not run.
+- **Postgres + BullMQ code paths** at runtime: the Prisma repositories, raw pgvector SQL, `SKIP LOCKED` relay and BullMQ
+  driver typecheck and are written against the same interfaces, but the test suites run on the memory drivers.
+- **Real-LLM mode**: the gateway is unit-tested with fake providers; no end-to-end run against the Anthropic/OpenAI
+  APIs was done for this submission, so prompt quality with real models is unmeasured.
+- **Browser E2E**: pages return 200 and the API flows are smoke-tested, but no Playwright run clicks through the UI.
+
+### Roadmap
+- Realtime push (SSE from the event bus) instead of polling.
+- Read replica / read models for the dashboards.
+- HNSW (ANN) index for candidate shortlisting at scale.
+- Object storage for resumes, transcripts and attachments.
+- SSO, roles and multi-tenancy; per-user MCP auth.
+- OpenTelemetry traces and metrics (correlation ids are already in place).
+- `prisma migrate` migrations instead of `db push`.
+- Run the suites against PGlite / testcontainers so the Prisma paths are tested.
+- A generated OpenAPI spec and typed client for web and MCP.
+- An eval harness for real-model quality (golden sets, LLM-as-judge, regression gates).
+- Real integrations (ATS, email, sourcing APIs) behind the existing adapters.
+- Voice and video interview adapters.
+
+---
+
+MIT licensed, see [LICENSE](LICENSE).
