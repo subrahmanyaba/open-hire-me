@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
-  AgentExecution,
+  type AgentExecution,
   BaseAgent,
   InvalidTransitionError,
-  MemoryQueue,
+  type MemoryQueue,
   NotFoundError,
   parseOrThrow,
   StateMachine,
@@ -42,7 +42,7 @@ const probeFeature: FeatureModule = {
     app.post('/probe/transition', async () => {
       StateMachine.fromTable('match', MATCH_TRANSITIONS).transition('SOURCED', 'HIRED');
     });
-    app.post('/probe/agent', async (req) => {
+    app.post('/probe/agent', async (_req) => {
       const agent = new EchoAgent({ llm: ctx.llm, agentRuns: ctx.agentRuns, clock: ctx.clock });
       return { text: await agent.run({ q: 'hi' }, { jobId: 'job-1', candidateId: 'cand-1' }) };
     });

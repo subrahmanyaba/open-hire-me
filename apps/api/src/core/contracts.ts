@@ -3,6 +3,7 @@
  * MemoryStore and AppConfig. Features may import THIS file (types + constants) but no other core file.
  * See docs/CONTRACTS.md.
  */
+import { timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import type {
   AgentRun,
@@ -21,6 +22,7 @@ import type {
   PrismaClient,
   SourcedCandidate,
   SourcingBatch,
+  User,
 } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -28,6 +30,7 @@ import {
   createId,
   currentCorrelationId,
   InvalidTransitionError,
+  sha256,
   type AgentRunLogger,
   type AuditLogger,
   type EventBus,
@@ -55,6 +58,7 @@ export type {
   OutreachThread,
   SourcedCandidate,
   SourcingBatch,
+  User,
 };
 
 // ---------------------------------------------------------------------------
@@ -185,7 +189,8 @@ export type EventPayloads = {
   MATCH_PENDING_APPROVAL: { matchId: string; jobId: string; candidateId: string };
   OUTREACH_APPROVED: { matchId: string };
   CANDIDATE_REPLIED: { threadId: string; messageId: string };
-  INTERVIEW_SLOT_SELECTED: { matchId: string; slotId: string; interviewToken: string };
+  /** No token in the payload: tokens are never persisted raw (outbox rows included). */
+  INTERVIEW_SLOT_SELECTED: { matchId: string; slotId: string };
   INTERVIEW_SCORED: { matchId: string; sessionId: string };
   CLIENT_REPORT_DELIVERED: { matchId: string; reportId: string };
 };
@@ -253,6 +258,10 @@ export interface AppConfig {
   sourcingCronEveryMs: number;
   sourcingBatchThreshold: number;
   scheduleLinkTtlHours: number;
+  /** Interview link lifetime after booking (INTERVIEW_LINK_TTL_HOURS, default 168). */
+  interviewLinkTtlHours: number;
+  /** Erase PII of candidates whose matches are all terminal and idle this long (PII_RETENTION_DAYS, default 180; 0 = off). */
+  piiRetentionDays: number;
   /**
    * HITL gate 1 (approve before outreach). manual: every match waits for a recruiter; auto_strong: STRONG_MATCH
    * verdicts are approved by the system, BORDERLINE still waits; auto: every match that reaches the queue is approved.
@@ -262,10 +271,90 @@ export interface AppConfig {
   hitlGate2Enabled: boolean;
   /** Optional live web/API sourcing backend (sourcing's LiveWebSourceAdapter). */
   sourcingLiveWeb: { enabled: boolean; endpoint?: string; apiKey?: string };
+  /** Authentication (docs/CONTRACTS.md section 13.1). */
+  auth: AuthConfig;
+  /** HTTP hardening (section 13.3). */
+  security: SecurityConfig;
   /** Run the demo seed when the API boots (defaults to true in memory mode). */
   seedOnBoot: boolean;
   webBaseUrl: string;
   corsOrigins: string[];
+}
+
+export interface AuthConfig {
+  /** HS256 signing secret (>= 32 chars; required in production). */
+  jwtSecret: string;
+  /** true when the built-in development secret is in use (never allowed in production). */
+  jwtSecretIsDevDefault: boolean;
+  /** Token lifetime, jose duration syntax ('8h', '30m', ...). */
+  jwtExpiresIn: string;
+  jwtIssuer: string;
+  jwtAudience: string;
+  /** Password of the seeded demo users (demo seed only). */
+  demoUserPassword: string;
+}
+
+export interface SecurityConfig {
+  bodyLimitBytes: number;
+  /** Fastify trustProxy: false, true, a hop count or a comma list of trusted addresses/CIDRs. */
+  trustProxy: boolean | number | string[];
+  rateLimit: { enabled: boolean; max: number; window: string };
+}
+
+// ---------------------------------------------------------------------------
+// Authentication / authorization (section 13) - route config + req.user typing
+// ---------------------------------------------------------------------------
+
+export const USER_ROLES = ['admin', 'recruiter', 'client'] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+/** The authenticated principal (req.user). Identity always comes from here, never from request bodies. */
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  /** Only for role 'client': equals Job.client of the jobs the user may see. */
+  clientName: string | null;
+}
+
+/**
+ * login: 10 / 15 min per IP+email; candidate: 60 / min per IP+token; candidate-message: 20 / min per token.
+ */
+export type RateLimitPolicy = 'login' | 'candidate' | 'candidate-message';
+
+/** Roles that reach a route when its config declares no `roles`. */
+export const DEFAULT_ROUTE_ROLES: readonly UserRole[] = ['admin', 'recruiter'];
+
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    /** true = no JWT required (candidate token routes, login, health). */
+    public?: boolean;
+    /** Roles allowed on this route; default DEFAULT_ROUTE_ROLES. */
+    roles?: readonly UserRole[];
+    /** Named rate-limit policy core applies to this route (section 13.3); default = the global limit. */
+    rateLimitPolicy?: RateLimitPolicy;
+  }
+  interface FastifyRequest {
+    /** Set by the core auth hook on every non-public route; null on public routes without a token. */
+    user: AuthUser | null;
+  }
+}
+
+/** The authenticated user of a protected route (throws if a route forgot to be protected). */
+export function requireUser(req: { user: AuthUser | null }): AuthUser {
+  if (!req.user) throw new AppError('UNAUTHENTICATED', 'Authentication required', 401);
+  return req.user;
+}
+
+/**
+ * Client scoping: a client user may only see resources of jobs whose `client` equals their clientName.
+ * Staff (admin, recruiter) see everything.
+ */
+export function canSeeClientJob(user: AuthUser | null, jobClient: string | null | undefined): boolean {
+  if (!user) return false;
+  if (user.role !== 'client') return true;
+  return !!user.clientName && jobClient === user.clientName;
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +377,7 @@ export interface MemoryStore {
   AppSetting: AppSetting[];
   OutboxEvent: OutboxEvent[];
   DeadLetter: DeadLetter[];
+  User: User[];
 }
 
 export type MemoryTableName = keyof MemoryStore;
@@ -309,6 +399,7 @@ export function createMemoryStore(): MemoryStore {
     AppSetting: [],
     OutboxEvent: [],
     DeadLetter: [],
+    User: [],
   };
 }
 
@@ -725,4 +816,19 @@ async function writeMatch(
   }
   void Outbox.enqueueMany(m, events, { now, correlationId });
   return { ok: true, match: row };
+}
+
+// ---------------------------------------------------------------------------
+// Candidate link tokens (section 13.3): only SHA-256 hashes are persisted
+// ---------------------------------------------------------------------------
+
+/** SHA-256 hex of a candidate link token - the only form stored (OutreachThread / InterviewSlot / InterviewSession). */
+export function hashToken(rawToken: string): string {
+  return sha256(rawToken);
+}
+
+/** Constant-time comparison of two token hashes (hex strings). */
+export function tokenHashEquals(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }

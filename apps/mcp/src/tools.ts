@@ -26,9 +26,8 @@ import {
 } from './format';
 
 export interface ToolDeps {
+  /** Authenticated API client. Who performs a state change (approvedBy, audit actor) is derived by the API from its JWT. */
   api: PlatformApiClient;
-  /** Actor recorded when a tool has no explicit actor argument. */
-  defaultActor: string;
 }
 
 interface ToolOutput {
@@ -41,9 +40,12 @@ const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint: false,
 const STATUS_HINTS: Record<number, string> = {
   0: 'Check that the platform API is running and PLATFORM_API_URL is correct.',
   400: 'The request was rejected by validation; fix the arguments and retry.',
+  401: 'The MCP server is not authenticated to the platform API: set PLATFORM_API_TOKEN, or PLATFORM_API_EMAIL and PLATFORM_API_PASSWORD.',
+  403: "The MCP server's API account does not have the role this action needs (e.g. settings are admin-only).",
   404: 'Nothing exists with that id; list the resources first to get a valid id.',
   409: 'The action is not allowed in the current state; fetch the resource to see its state before retrying.',
   410: 'The resource has expired.',
+  429: 'Rate limited by the platform API; wait a minute before retrying.',
 };
 
 /** Maps any failure into an MCP tool error result the model can read and act on. */
@@ -75,7 +77,6 @@ async function run(fn: () => Promise<ToolOutput>): Promise<CallToolResult> {
 }
 
 const id = (what: string) => z.string().trim().min(1).max(200).describe(`${what} id`);
-const actor = (what: string) => z.string().trim().min(1).max(200).describe(what);
 
 const ConstraintsSchema = z
   .object({
@@ -99,7 +100,7 @@ const ConstraintsSchema = z
 const listText = (title: string, lines: string[], empty: string) =>
   lines.length ? `${title} (${lines.length}):\n${lines.join('\n')}` : empty;
 
-export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps): void {
+export function registerTools(server: McpServer, { api }: ToolDeps): void {
 
   // ---------------------------------------------------------------- jobs
   server.registerTool(
@@ -152,7 +153,7 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
     },
     async ({ title, client, rawDescription, constraints }) =>
       run(async () => {
-        const job = await api.createJob({ title, client, rawDescription, constraints: constraints ?? {}, createdBy: defaultActor });
+        const job = await api.createJob({ title, client, rawDescription, constraints: constraints ?? {} });
         const head = job.onboardingError
           ? `Created job ${job.id} but onboarding failed (still ${job.state}): ${job.onboardingError}`
           : `Created job ${job.id} (${job.state}).`;
@@ -171,13 +172,12 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
         jobId: id('Job'),
         status: z.enum(JOB_STATES).describe('Target state'),
         reason: z.string().trim().max(1000).optional().describe('Why (kept in the audit log)'),
-        actor: actor('Who is making the change (defaults to the configured recruiter)').optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ jobId, status, reason, actor: who }) =>
+    async ({ jobId, status, reason }) =>
       run(async () => {
-        const job = await api.setJobStatus(jobId, status, who ?? defaultActor, reason);
+        const job = await api.setJobStatus(jobId, status, reason);
         return { text: `Job ${job.id} is now ${job.state}.`, data: jobRow(job) };
       }),
   );
@@ -197,7 +197,7 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
     },
     async ({ jobIds }) =>
       run(async () => {
-        const batch = await api.runSourcingBatch(defaultActor, jobIds);
+        const batch = await api.runSourcingBatch(jobIds);
         return { text: `Started sourcing batch ${batch.id} (${batch.status}).\n${batchLine(batch)}`, data: batchRow(batch) };
       }),
   );
@@ -288,15 +288,14 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
         'recruiter has explicitly approved. Returns 409 if the match is not pending.',
       inputSchema: {
         matchId: id('Match'),
-        recruiter: actor('Recruiter identity recorded on the approval (e.g. an e-mail)'),
         note: z.string().trim().max(2000).optional().describe('Optional approval note'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ matchId, recruiter, note }) =>
+    async ({ matchId, note }) =>
       run(async () => {
-        const match = await api.approveMatch(matchId, recruiter, note);
-        return { text: `Approved match ${match.id} as ${recruiter}; outreach will be sent. State: ${match.state}.`, data: matchRow(match) };
+        const match = await api.approveMatch(matchId, note);
+        return { text: `Approved match ${match.id}${match.approvedBy ? ` as ${match.approvedBy}` : ''}; outreach will be sent. State: ${match.state}.`, data: matchRow(match) };
       }),
   );
 
@@ -307,15 +306,14 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
       description: 'Reject a match awaiting review with a reason. REJECTED is terminal for that match.',
       inputSchema: {
         matchId: id('Match'),
-        recruiter: actor('Recruiter identity recorded on the rejection'),
         reason: z.string().trim().min(1).max(2000).describe('Why the candidate is rejected (kept in the audit log)'),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ matchId, recruiter, reason }) =>
+    async ({ matchId, reason }) =>
       run(async () => {
-        const match = await api.rejectMatch(matchId, recruiter, reason);
-        return { text: `Rejected match ${match.id} as ${recruiter}. State: ${match.state}.`, data: matchRow(match) };
+        const match = await api.rejectMatch(matchId, reason);
+        return { text: `Rejected match ${match.id}${match.rejectedBy ? ` as ${match.rejectedBy}` : ''}. State: ${match.state}.`, data: matchRow(match) };
       }),
   );
 
@@ -368,16 +366,15 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
         'CLIENT_NOTIFIED. Accepts a report id or match id.',
       inputSchema: {
         reportId: id('Report (or match)'),
-        recruiter: actor('Recruiter identity recorded on the sign-off'),
         note: z.string().trim().max(2000).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ reportId, recruiter, note }) =>
+    async ({ reportId, note }) =>
       run(async () => {
-        const result = await api.signoffReport(reportId, recruiter, note);
+        const result = await api.signoffReport(reportId, note);
         const status = typeof result.status === 'string' ? result.status : 'updated';
-        return { text: `Signed off report ${reportId} as ${recruiter} (status ${status}).`, data: { reportId, result } };
+        return { text: `Signed off report ${reportId} (status ${status}).`, data: { reportId, result } };
       }),
   );
 
@@ -389,14 +386,13 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
       inputSchema: {
         reportId: id('Report (or match)'),
         decision: z.enum(['HIRED', 'REJECTED']),
-        decidedBy: z.string().trim().min(1).max(200).optional().describe('Who decided (default "client")'),
         note: z.string().trim().max(2000).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ reportId, decision, decidedBy, note }) =>
+    async ({ reportId, decision, note }) =>
       run(async () => {
-        const result = await api.recordDecision(reportId, decision, decidedBy ?? 'client', note);
+        const result = await api.recordDecision(reportId, decision, note);
         return { text: `Recorded decision ${decision} for ${reportId}.`, data: { reportId, decision, result } };
       }),
   );
@@ -421,16 +417,16 @@ export function registerTools(server: McpServer, { api, defaultActor }: ToolDeps
     {
       title: 'Enable/disable HITL gate 2',
       description:
-        'Turn HITL gate 2 on or off. Disabling it lets client reports go out without recruiter sign-off; confirm with the user first.',
+        'Turn HITL gate 2 on or off (admin role only). Disabling it lets client reports go out without recruiter sign-off; ' +
+        'confirm with the user first.',
       inputSchema: {
         enabled: z.boolean().describe('true = require recruiter sign-off before delivery'),
-        updatedBy: actor('Who is changing the setting (defaults to the configured recruiter)').optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ enabled, updatedBy }) =>
+    async ({ enabled }) =>
       run(async () => {
-        const s = await api.setHitlGate2(enabled, updatedBy ?? defaultActor);
+        const s = await api.setHitlGate2(enabled);
         return { text: `HITL gate 2 is now ${s.gate2Enabled ? 'ENABLED' : 'DISABLED'}.`, data: { ...s } };
       }),
   );

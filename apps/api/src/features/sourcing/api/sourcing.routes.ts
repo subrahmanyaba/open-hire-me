@@ -4,16 +4,16 @@
  *   GET  /sourcing/batches          ?limit=                 -> { items }
  *   GET  /sourcing/batches/:id                              -> SourcingBatch (+ sourcedCandidateIds)
  *   GET  /sourcing/candidates       ?batchId=&jobId=&limit= -> { items }
+ * Auth: staff only (core default roles admin, recruiter). requestedBy is taken from the token.
  */
 import { NotFoundError, parseOrThrow } from '@platform/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { SourcedCandidate, SourcingBatch } from '../../../core/contracts';
+import { requireUser, type SourcedCandidate, type SourcingBatch } from '../../../core/contracts';
 import type { SourcingService } from '../workers/sourcing.service';
 
 const RunBody = z.object({
   jobIds: z.array(z.string().min(1)).max(100).optional(),
-  requestedBy: z.string().min(1).max(200).optional(),
 });
 const ListBatchesQuery = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) });
 const IdParams = z.object({ id: z.string().min(1) });
@@ -41,7 +41,7 @@ function candidateView(c: SourcedCandidate) {
 export async function registerSourcingRoutes(app: FastifyInstance, service: SourcingService): Promise<void> {
   app.post('/sourcing/batches/run', async (req, reply) => {
     const body = parseOrThrow(RunBody, req.body ?? {});
-    const batch = await service.triggerBatch({ trigger: 'MANUAL', jobIds: body.jobIds, requestedBy: body.requestedBy ?? 'recruiter' });
+    const batch = await service.triggerBatch({ trigger: 'MANUAL', jobIds: body.jobIds, requestedBy: requireUser(req).email });
     reply.code(201);
     return batchView(batch!);
   });

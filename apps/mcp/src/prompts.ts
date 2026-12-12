@@ -26,10 +26,9 @@ export function registerPrompts(server: McpServer, api: PlatformApiClient): void
       description: 'Walk the recruiter through every match awaiting HITL approval, one at a time, with evidence.',
       argsSchema: {
         jobId: z.string().optional().describe('Only triage matches for this job'),
-        recruiter: z.string().optional().describe('Recruiter identity to record on decisions'),
       },
     },
-    async ({ jobId, recruiter }) => {
+    async ({ jobId }) => {
       const pending = await attempt(() => api.listMatches({ jobId, state: 'PENDING_HITL_APPROVAL' }));
       const queue = pending.ok
         ? pending.value.length
@@ -48,8 +47,8 @@ export function registerPrompts(server: McpServer, api: PlatformApiClient): void
           '2. Give a one-line recommendation grounded only in that evidence - never in guesses about identity, age, gender, ' +
             'nationality or other protected attributes. Profiles are blind on purpose; do not try to de-anonymise them.',
           '3. Ask the recruiter to approve, reject (with a reason) or skip. Wait for an explicit answer.',
-          `4. Only then call approve_match or reject_match with recruiter="${recruiter ?? '<ask the recruiter for their identity>'}". ` +
-            'Approving sends real outreach to the candidate.',
+          '4. Only then call approve_match or reject_match. The decision is recorded under the identity of the API account ' +
+            'this MCP server is signed in as. Approving sends real outreach to the candidate.',
           'Finish with a tally of approved / rejected / skipped.',
         ].join('\n'),
       );

@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildTestApp, type TestApp } from '../../../test/helpers';
-import type { Job, JobMatch, SourcedCandidate } from '../../core/contracts';
+import { hashToken, type Job, type JobMatch, type OutreachMessage, type SourcedCandidate } from '../../core/contracts';
 import { classifyReply } from './agent/heuristics';
 import { cannedReply, generateSlotTimes } from './domain/rules';
 import { createOutreachFeature } from './index';
 
 const NOW = new Date('2026-12-11T09:00:00.000Z');
+
+/** Raw token of the link delivered in an outbound email (the only place the raw token exists). */
+function linkToken(message: OutreachMessage, key: 'scheduleUrl' | 'interviewUrl'): string {
+  const url = (message.metadata as Record<string, string>)[key]!;
+  return url.split('/').at(-1)!;
+}
 
 function seed(t: TestApp, opts: { matchId?: string; approved?: boolean } = {}) {
   const { ctx } = t;
@@ -185,9 +191,12 @@ describe('outreach - Stage 4B + scheduling', () => {
 
     const slotLinkMsg = t.ctx.memory.OutreachMessage.find((m) => m.kind === 'SLOT_LINK')!;
     const updated = t.ctx.memory.OutreachThread.find((x) => x.id === thread.id)!;
-    expect(updated.scheduleToken).toBeTruthy();
+    const scheduleToken = linkToken(slotLinkMsg, 'scheduleUrl');
+    // Only the SHA-256 hash is stored; the raw token lives only in the emailed link.
+    expect(updated.scheduleTokenHash).toBe(hashToken(scheduleToken));
+    expect(JSON.stringify(t.ctx.memory.OutreachThread)).not.toContain(scheduleToken);
     expect(updated.scheduleTokenExpiresAt!.getTime()).toBe(NOW.getTime() + 72 * 3_600_000);
-    expect(slotLinkMsg.body).toContain(`http://localhost:3000/schedule/${updated.scheduleToken}`);
+    expect(slotLinkMsg.body).toContain(`http://localhost:3000/schedule/${scheduleToken}`);
     expect(t.ctx.memory.InterviewSlot).toHaveLength(6);
 
     // a second positive reply must not re-send the slot link
@@ -195,7 +204,7 @@ describe('outreach - Stage 4B + scheduling', () => {
     await t.ctx.settle();
     expect(t.ctx.memory.OutreachMessage.filter((m) => m.kind === 'SLOT_LINK')).toHaveLength(1);
 
-    const token = updated.scheduleToken!;
+    const token = scheduleToken;
     const sched = await t.app.inject({ method: 'GET', url: `/api/schedule/${token}` });
     expect(sched.statusCode).toBe(200);
     const view = sched.json();
@@ -213,10 +222,11 @@ describe('outreach - Stage 4B + scheduling', () => {
 
     const slot = t.ctx.memory.InterviewSlot.find((s) => s.id === view.slots[0].id)!;
     expect(slot.bookedMatchId).toBe('match-1');
-    expect(slot.interviewToken).toBe(booked.interviewToken);
+    expect(slot.interviewTokenHash).toBe(hashToken(booked.interviewToken));
+    expect(JSON.stringify([t.ctx.memory.InterviewSlot, t.ctx.memory.InterviewSession, t.ctx.memory.OutboxEvent])).not.toContain(booked.interviewToken);
     const confirm = t.ctx.memory.OutreachMessage.find((m) => m.kind === 'BOOKING_CONFIRMATION')!;
     expect(confirm.body).toContain(`http://localhost:3000/interview/${booked.interviewToken}`);
-    expect(slotEvents).toEqual([{ matchId: 'match-1', slotId: slot.id, interviewToken: booked.interviewToken }]);
+    expect(slotEvents).toEqual([{ matchId: 'match-1', slotId: slot.id }]);
 
     // second booking attempt for the same application -> 409
     const again = await t.app.inject({ method: 'POST', url: `/api/schedule/${token}`, payload: { slotId: view.slots[1].id } });
@@ -255,7 +265,7 @@ describe('outreach - Stage 4B + scheduling', () => {
     const close = t.ctx.memory.OutreachMessage.find((m) => m.kind === 'DECLINE_CLOSE')!;
     expect(close.body).toMatch(/Thank you for letting me know/);
     expect(t.ctx.memory.OutreachThread[0]!.status).toBe('CLOSED');
-    expect(t.ctx.memory.OutreachThread[0]!.scheduleToken).toBeNull();
+    expect(t.ctx.memory.OutreachThread[0]!.scheduleTokenHash).toBeNull();
     // closed thread no longer accepts replies
     const res = await t.app.inject({ method: 'POST', url: `/api/outreach/threads/${thread.id}/reply`, payload: { body: 'hello?' } });
     expect(res.statusCode).toBe(409);
@@ -282,13 +292,13 @@ describe('outreach - Stage 4B + scheduling', () => {
     const thread = await approveAndSend(t);
     await t.app.inject({ method: 'POST', url: `/api/outreach/threads/${thread.id}/simulate-reply`, payload: { intent: 'POSITIVE_ACK' } });
     await t.ctx.settle();
-    const token = t.ctx.memory.OutreachThread[0]!.scheduleToken!;
+    const token = linkToken(t.ctx.memory.OutreachMessage.find((m) => m.kind === 'SLOT_LINK')!, 'scheduleUrl');
     const slotId = t.ctx.memory.InterviewSlot[0]!.id;
     expect((await t.app.inject({ method: 'GET', url: '/api/schedule/nope' })).statusCode).toBe(404);
     t.ctx.advanceTime(73 * 3_600_000);
     const res = await t.app.inject({ method: 'GET', url: `/api/schedule/${token}` });
     expect(res.statusCode).toBe(410);
-    expect(res.json().error.code).toBe('GONE');
+    expect(res.json().error.code).toBe('LINK_EXPIRED');
     const book = await t.app.inject({ method: 'POST', url: `/api/schedule/${token}`, payload: { slotId } });
     expect(book.statusCode).toBe(410);
     expect(matchState(t)).toBe('ACKNOWLEDGED');
@@ -307,7 +317,9 @@ describe('outreach - Stage 4B + scheduling', () => {
     }
     await t.ctx.settle();
     expect(t.ctx.memory.InterviewSlot).toHaveLength(6); // second link reuses the free slots
-    const [a, b] = t.ctx.memory.OutreachThread.map((x) => x.scheduleToken!);
+    const [a, b] = t.ctx.memory.OutreachThread.map((x) =>
+      linkToken(t.ctx.memory.OutreachMessage.find((m) => m.threadId === x.id && m.kind === 'SLOT_LINK')!, 'scheduleUrl'),
+    );
     const slotId = t.ctx.memory.InterviewSlot[0]!.id;
     expect((await t.app.inject({ method: 'POST', url: `/api/schedule/${a}`, payload: { slotId } })).statusCode).toBe(200);
     const clash = await t.app.inject({ method: 'POST', url: `/api/schedule/${b}`, payload: { slotId } });

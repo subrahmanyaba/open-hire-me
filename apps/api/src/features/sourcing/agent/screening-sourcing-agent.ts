@@ -206,6 +206,8 @@ export class ScreeningSourcingAgent extends BaseAgent<SourcingAgentInput, Sourci
         newIds.push(created.id);
         continue;
       }
+      // Privacy tombstone: an erased person (dedupeKey kept as a suppression key) is never re-ingested or re-matched.
+      if (row.erasedAt) continue;
       const prov = readProvenance(row.provenance) ?? newProvenance(discovery, confidence, g.seenOn);
       if (prov.matchedJobIds.includes(job.jobId)) {
         duplicates.push(row.id);

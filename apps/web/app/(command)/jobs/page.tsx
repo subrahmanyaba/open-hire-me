@@ -9,22 +9,28 @@ import { StatusBadge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState, PageHeader, QueryState } from '@/components/states';
 import { useJobs } from '@/lib/queries';
+import { useRole } from '@/components/auth';
+import { permissions } from '@/lib/auth';
 import { fmtRelative, humanize } from '@/lib/utils';
 
 export default function JobsPage() {
   const jobs = useJobs(true);
   const router = useRouter();
+  const role = useRole();
+  const canCreate = !!role && permissions.operate(role);
   return (
     <>
       <PageHeader
         title="Jobs"
         description="Every job the OnboardingAgent has decomposed into searchable criteria."
         actions={
-          <Button asChild>
-            <Link href="/jobs/new">
-              <Plus /> New job
-            </Link>
-          </Button>
+          canCreate ? (
+            <Button asChild>
+              <Link href="/jobs/new">
+                <Plus /> New job
+              </Link>
+            </Button>
+          ) : undefined
         }
       />
       <QueryState query={jobs} rows={5}>
@@ -35,11 +41,13 @@ export default function JobsPage() {
               title="No jobs yet"
               description="Submit a raw job description and the OnboardingAgent will build boolean queries, skills and a scoring rubric."
               action={
-                <Button asChild>
-                  <Link href="/jobs/new">
-                    <Plus /> Onboard your first job
-                  </Link>
-                </Button>
+                canCreate ? (
+                  <Button asChild>
+                    <Link href="/jobs/new">
+                      <Plus /> Onboard your first job
+                    </Link>
+                  </Button>
+                ) : undefined
               }
             />
           ) : (

@@ -4,7 +4,7 @@ import * as React from 'react';
 import { AlertTriangle, Inbox, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { errorMessage } from '@/lib/api';
+import { errorMessage, isApiStatus } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 export function LoadingState({ rows = 4, className, label = 'Loading' }: { rows?: number; className?: string; label?: string }) {
@@ -43,7 +43,11 @@ export function EmptyState({
   );
 }
 
-export function ErrorState({ error, onRetry, className, title = 'Could not load data' }: { error: unknown; onRetry?: () => void; className?: string; title?: string }) {
+export function ErrorState({ error, onRetry, className, title }: { error: unknown; onRetry?: () => void; className?: string; title?: string }) {
+  const forbidden = isApiStatus(error, 403);
+  title ??= forbidden ? 'Access denied' : isApiStatus(error, 429) ? 'Slow down' : 'Could not load data';
+  // Retrying a 403 or 401 cannot succeed; 429 can, after a pause.
+  if (forbidden || isApiStatus(error, 401)) onRetry = undefined;
   return (
     <div role="alert" className={cn('flex flex-col items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-6 text-center', className)}>
       <AlertTriangle className="h-5 w-5 text-destructive" />

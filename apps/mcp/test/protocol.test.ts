@@ -60,12 +60,13 @@ describe('MCP protocol round-trip (in-memory transport)', () => {
     ctx = await connect(on('GET', '/matches', fx.pendingMatches));
     const { prompts } = await ctx.client.listPrompts();
     expect(prompts.map((p) => p.name).sort()).toEqual(['job_status_report', 'triage_approvals']);
-    const p = await ctx.client.getPrompt({ name: 'triage_approvals', arguments: { recruiter: 'r@agency.test' } });
+    const p = await ctx.client.getPrompt({ name: 'triage_approvals', arguments: {} });
     const text = (p.messages[0]!.content as { text: string }).text;
     expect(ctx.calls[0]!.query).toEqual({ state: 'PENDING_HITL_APPROVAL' });
     expect(text).toContain('Current queue (2)');
     expect(text).toContain(fx.pendingMatches.body.items[0].id);
-    expect(text).toContain('recruiter="r@agency.test"');
+    expect(text).not.toMatch(/recruiter="/);
+    expect(text).toContain('identity of the API account');
     expect(text).toMatch(/get_match/);
   });
 

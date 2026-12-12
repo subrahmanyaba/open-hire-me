@@ -7,7 +7,7 @@ import type { InterviewService } from '../api/interview-service';
 
 interface PrewarmJob {
   matchId: string;
-  interviewToken: string;
+  slotId: string;
 }
 
 export const prewarmJobId = (matchId: string) => `interview-prewarm:${matchId}`;
@@ -16,12 +16,13 @@ export async function registerInterviewWorkers(ctx: FeatureContext, service: Int
   const queue = ctx.queue<PrewarmJob>(QUEUES.INTERVIEW);
   queue.process(async (job) => {
     if (job.name !== 'prewarm-session') return;
-    await service.ensureSession(job.data.interviewToken);
+    // Tokens are never carried in events/jobs (only hashes are stored); the slot id identifies the booking.
+    await service.prewarm(job.data.slotId);
   });
   ctx.eventBus.subscribe(
     EVENTS.INTERVIEW_SLOT_SELECTED,
-    async ({ matchId, interviewToken }) => {
-      await queue.add('prewarm-session', { matchId, interviewToken }, { jobId: prewarmJobId(matchId) });
+    async ({ matchId, slotId }) => {
+      await queue.add('prewarm-session', { matchId, slotId }, { jobId: prewarmJobId(matchId) });
     },
     { name: 'interview:prewarm' },
   );

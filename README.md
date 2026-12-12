@@ -14,7 +14,7 @@ and Claude through a production-style LLM gateway.
 [Quick start](#quick-start-no-docker-2-commands) · [5-minute demo](#guided-5-minute-demo) ·
 [Docker & real LLM](#full-setup-docker-compose-real-llm-env-reference) · [System architecture](#system-architecture) ·
 [Code architecture](#code-architecture) · [The agents](#the-six-agents) ·
-[Reliability & safety](#reliability-safety--observability) · [Decisions & trade-offs](#architecture-decisions--trade-offs) ·
+[Reliability & safety](#reliability-safety--observability) · [Security model](#security-model) · [Decisions & trade-offs](#architecture-decisions--trade-offs) ·
 [Testing](#testing) · [MCP](#drive-it-from-claude-mcp) · [Status & roadmap](#project-status)
 
 ---
@@ -64,7 +64,20 @@ The commands are the same on Windows (PowerShell), macOS and Linux. `npm run dev
 
 - the **API** on http://localhost:4000/api, in memory mode with in-process queues and a deterministic mock LLM. It
   seeds demo data through the real six-agent pipeline on every boot (about 5-10 s);
-- the **web app** on http://localhost:3000. Open this one. The first page load compiles for a few seconds.
+- the **web app** on http://localhost:3000. Open this one. The first page load compiles for a few seconds, then
+  you land on the **sign-in page**.
+
+Every staff page needs a login (JWT, see [Security model](#security-model)). The demo seed creates three accounts,
+all with the password `demo-pass-2026` (`DEMO_USER_PASSWORD`). In development the sign-in page lists them with a
+one-click **Fill** button (`NEXT_PUBLIC_DEMO_MODE=true`):
+
+| Account | Role | Can do |
+|---|---|---|
+| `recruiter@demo.test` | recruiter | The whole pipeline: jobs, sourcing, approvals, candidate simulator, sign-off, traces |
+| `client@demo.test` | client | Read-only view of **Acme Payments** jobs and their delivered reports; record Hired / Rejected |
+| `admin@demo.test` | admin | Everything a recruiter can, plus **Users** (create, change role, deactivate) and the gate 2 setting |
+
+Candidate pages (`/schedule/:token`, `/interview/:token`) need no login: the token in the link is the credential.
 
 When the seed finishes, the API terminal prints a banner like this (ids and tokens are random on every boot):
 
@@ -85,6 +98,11 @@ When the seed finishes, the API terminal prints a banner like this (ids and toke
   Slot picker (ACKNOWLEDGED): http://localhost:3000/schedule/<scheduleToken>
   Interview room (SLOT_SELECTED): http://localhost:3000/interview/<interviewToken>
   Client report            : http://localhost:3000/reports/<reportId>
+
+  Demo users (POST /api/auth/login):
+    admin     admin@demo.test        password: demo-pass-2026
+    recruiter recruiter@demo.test    password: demo-pass-2026
+    client    client@demo.test       password: demo-pass-2026  (client: Acme Payments)
 ===========================================
 ```
 
@@ -114,10 +132,12 @@ PowerShell `$env:` variables persist for the rest of that terminal session. Clos
 
 Everything below happens in the browser at http://localhost:3000. The left sidebar switches between the
 **Recruiter Command Center** (dashboard, jobs, sourcing, approvals, reports) and the **Candidate Experience** (inbox,
-slot picker, interview room). On most pages a **Trace** button opens the agent execution drawer.
+slot picker, interview room). On most pages a **Trace** button opens the agent execution drawer. The header shows who
+is signed in, their role, and a sign-out button.
 
 | # | Where | Click | What you should see |
 |---|---|---|---|
+| 0 | **Sign in** `/login` | **Fill** next to *Recruiter* → **Sign in** | You land on the dashboard as *Demo Recruiter*. Any page opened while signed out redirects here and back afterwards. |
 | 1 | **Dashboard** `/` | – | Pipeline counts by state, recent agent runs, 3 seeded jobs. |
 | 2 | Dashboard | **Run Batch Sourcing Now** | A MANUAL batch: the ScreeningSourcingAgent searches the 3 simulated sources and MatchingAgent scores new candidates. Open `/sourcing` to see each profile's provenance (adapter, query, URL, confidence). |
 | 3 | *(optional)* **Jobs** → **New job** `/jobs/new` | paste any JD → submit | The OnboardingAgent returns boolean queries, must-have skills, a weighted rubric and an embedding within about a second (mock LLM). |
@@ -130,6 +150,11 @@ slot picker, interview room). On most pages a **Trace** button opens the agent e
 | 10 | **Reports** `/reports` → the new report | – | Caliber gauge and dimension bars, risks, verified transcript quotes, recommendation, full audit trail. |
 | 11 | Report | **Sign off & deliver** | HITL gate 2. The match becomes `CLIENT_NOTIFIED`. (Gate 2 can be toggled on `/reports` or with `HITL_GATE2_MODE=auto`; when off, briefs deliver immediately.) |
 | 12 | Report | **Hired** (or **Rejected**) | The client decision is recorded and the match ends in `HIRED`. The dashboard counts update. |
+| 13 | *(roles)* sign out → sign in as **client** | **Client Reports** | The client portal: only Acme Payments jobs and delivered reports, no dashboard, approvals, traces or gate 2 control. Opening `/approvals` shows *You don't have access*. |
+| 14 | *(roles)* sign in as **admin** | **Users** `/admin/users` | List users, create one (e.g. a client for *Lumen Health*), change a role, deactivate an account. Only the admin sees the gate 2 switch on `/reports`. |
+
+Approvals, rejections and sign-offs are recorded under the signed-in user's e-mail (from the token): there is no
+"recruiter name" field to fill in or spoof.
 
 Shortcuts: steps 8-12 can start from the seeded candidates. Use the slot-picker, interview and report URLs from the
 API banner, or open the seeded threads in the inbox.
@@ -140,22 +165,52 @@ API banner, or open the seeded threads in the inbox.
 
 ### Docker Compose
 
+Compose has no built-in secrets: it refuses to start until `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `JWT_SECRET`
+are in `.env`. For a local demo (seeded data + demo logins listed on `/login`):
+
 ```bash
-cp .env.example .env          # optional; defaults are fine
-docker compose up --build     # web :3000, api :4000
+printf 'POSTGRES_PASSWORD=%s\nREDIS_PASSWORD=%s\nJWT_SECRET=%s\nSEED_ON_START=true\nNEXT_PUBLIC_DEMO_MODE=true\n' \
+  "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 48)" > .env
+docker compose up --build     # web http://localhost:3000, api http://localhost:4000/api (loopback only)
 ```
+
+For a real deployment leave `SEED_ON_START` / `NEXT_PUBLIC_DEMO_MODE` unset (the demo seed creates users with a known
+password) and see [SECURITY.md](SECURITY.md).
 
 | Service | Image / command | Purpose | Health / restart |
 |---|---|---|---|
-| `postgres` | `pgvector/pgvector:pg16` | System of record + vector similarity (`vector(1536)` columns) | `pg_isready`; `unless-stopped`; volume `pgdata` |
-| `redis` | `redis:7-alpine --appendonly yes` | BullMQ queues and the event bus, **AOF persistence** so queued and delayed jobs survive restarts | `redis-cli ping`; volume `redisdata` |
-| `api` | `apps/api/Dockerfile` (default CMD) | `prisma db push` → idempotent seed (`SEED_ON_START`) → HTTP API with `RUN_WORKERS=false` + outbox relay | `GET /api/ready` (DB + Redis + LLM) |
-| `worker-pipeline` | same image, `npx tsx src/worker.ts` | `WORKER_FEATURES=onboarding,sourcing,matching,client-feedback` + outbox relay | starts after `api` is healthy |
-| `worker-realtime` | same image, `npx tsx src/worker.ts` | `WORKER_FEATURES=outreach,interview` (latency-sensitive) + outbox relay | starts after `api` is healthy |
-| `web` | `apps/web/Dockerfile` (Next.js standalone) | UI | after `api` is healthy |
+| `postgres` | `pgvector/pgvector:pg16` | System of record + vector similarity (`vector(1536)` columns). Not published | `pg_isready`; `unless-stopped`; volume `pgdata` |
+| `redis` | `redis:7-alpine`, `--requirepass`, `--appendonly yes` | BullMQ queues and the event bus, password-protected, **AOF persistence** so queued and delayed jobs survive restarts. Not published | `redis-cli ping`; volume `redisdata` |
+| `api` | `apps/api/Dockerfile` (entrypoint script) | `prisma migrate deploy` → optional idempotent seed (`SEED_ON_START`) → `node dist/main.js` with `RUN_WORKERS=false` + outbox relay | `GET /api/ready` (DB + Redis + LLM) |
+| `worker-pipeline` | same image, `node dist/worker.js` | `WORKER_FEATURES=onboarding,sourcing,matching,client-feedback` + outbox relay | starts after `api` is healthy |
+| `worker-realtime` | same image, `node dist/worker.js` | `WORKER_FEATURES=outreach,interview` (latency-sensitive) + outbox relay | starts after `api` is healthy |
+| `web` | `apps/web/Dockerfile` (Next.js standalone) | UI | `GET /`; after `api` is healthy |
 | `mcp` *(profile `mcp`)* | `apps/mcp/Dockerfile` | MCP server over Streamable HTTP on :4100 | `/healthz`; needs `MCP_AUTH_TOKEN` |
 
-MCP is opt-in: `MCP_AUTH_TOKEN=<secret> docker compose --profile mcp up --build`.
+MCP is opt-in: `MCP_AUTH_TOKEN=<secret> docker compose --profile mcp up --build` (plus `PLATFORM_API_EMAIL` /
+`PLATFORM_API_PASSWORD` of a recruiter account, or `PLATFORM_API_TOKEN`).
+
+**Images.** Multi-stage builds: `npm ci` from the lockfile, the API and MCP server are bundled with tsup
+(`dist/*.js`, ESM, `@platform/shared` compiled in), and the runtime stage holds production dependencies only
+(`npm ci --omit=dev`; the API image adds a pinned Prisma CLI for `migrate deploy`). Containers run as the non-root
+`node` user with a `HEALTHCHECK`; Compose adds `init`, `no-new-privileges`, `cap_drop: ALL`, memory/CPU limits and log
+rotation. Only `web` and `api` publish ports, on `PUBLISH_HOST` (default `127.0.0.1`).
+
+**Database migrations.** The schema is versioned in `apps/api/prisma/migrations` (no `db push`):
+
+```bash
+npm run db:migrate:dev -- --name <change>   # dev: create + apply a migration from schema.prisma changes
+npm run db:migrate:deploy                   # prod/CI: apply pending migrations (the api container does this on start)
+npm run db:migrate:status                   # what is applied / pending
+npm run db:migrate:diff                     # SQL needed to bring the DATABASE_URL database to schema.prisma
+```
+
+pgvector columns are `Unsupported("vector(1536)")` in the schema; the initial migration also runs
+`CREATE EXTENSION IF NOT EXISTS vector`. Set `MIGRATE_ON_START=false` if a separate release job runs migrations.
+
+**CI** (`.github/workflows/ci.yml`): typecheck, lint, tests, build and the memory-mode smoke test; `npm audit
+--omit=dev --audit-level=critical`; an integration job against real Postgres (pgvector) + Redis (migrations, drift
+check, seed, bundled API in prisma + bullmq mode, smoke test); and a build (no push) of every Docker image.
 
 > **Not verified here:** the Compose stack was not run on the development machine (no Docker available). The file was
 > checked for structure, and the API, worker and seed entrypoints it calls are exercised in memory mode. See
@@ -166,7 +221,7 @@ To run against your own Postgres/Redis without Docker:
 ```bash
 # Postgres with the pgvector extension and Redis must be running.
 # .env: DATABASE_URL=postgresql://... QUEUE_DRIVER=bullmq REDIS_URL=redis://localhost:6379
-npm run db:push        # sync the Prisma schema
+npm run db:migrate:deploy   # apply the versioned migrations
 npm run seed           # idempotent; `npm run seed -- --force` seeds another round
 npm run dev:api        # HTTP + all workers in one process (RUN_WORKERS=true)
 # or split: RUN_WORKERS=false for the API, plus one or more `npm run worker -w @platform/api` with WORKER_FEATURES
@@ -234,8 +289,14 @@ Everything is optional. Grouped and commented in [`.env.example`](.env.example).
 | `SEED_ON_BOOT` / `SEED_ON_START` | `true` in memory mode / `true` (Docker) | Seed the demo |
 | `API_PORT`, `API_HOST`, `CORS_ORIGINS`, `WEB_BASE_URL` | 4000, 0.0.0.0, `WEB_BASE_URL`, `http://localhost:3000` | HTTP |
 | `LOG_LEVEL` | `info` | pino log level |
-| `NEXT_PUBLIC_API_URL` | `http://localhost:4000/api` | Where the browser reaches the API |
-| `PLATFORM_API_URL`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_AUTH_TOKEN` | see [MCP](#drive-it-from-claude-mcp) | MCP server |
+| `JWT_SECRET`, `JWT_EXPIRES_IN`, `JWT_ISSUER`, `JWT_AUDIENCE` | dev secret (**required in production**), `8h`, `open-hire-me`, `open-hire-me-api` | Access tokens, see [Security model](#security-model) |
+| `DEMO_USER_PASSWORD` | `demo-pass-2026` | Password of the seeded demo users (demo seed only) |
+| `RATE_LIMIT_ENABLED`, `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW` | `true`, 300, `1 minute` | Global API rate limit (login and candidate-link limits are fixed) |
+| `TRUST_PROXY`, `API_BODY_LIMIT_BYTES` | `false`, 1 MiB | Proxy trust (client IPs for rate limits), request size cap |
+| `INTERVIEW_LINK_TTL_HOURS`, `PII_RETENTION_DAYS` | 168, 180 (0 = off) | Interview link expiry; automatic erasure of finished candidates |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:4000/api` | Where the browser reaches the API (build time; also the CSP `connect-src`) |
+| `NEXT_PUBLIC_DEMO_MODE` | `true` in `.env.example`, `false` in the Docker image | List the demo accounts on `/login`. **`false` in production** |
+| `PLATFORM_API_URL`, `PLATFORM_API_EMAIL` / `PLATFORM_API_PASSWORD` or `PLATFORM_API_TOKEN`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_AUTH_TOKEN` | see [MCP](#drive-it-from-claude-mcp) | MCP server |
 
 ### Human checkpoints: manual or automatic
 
@@ -543,6 +604,76 @@ deterministic code that the model cannot override.
 
 ---
 
+## Security model
+
+Binding contract: [`docs/CONTRACTS.md`](docs/CONTRACTS.md) §13. Reporting and operator notes: [SECURITY.md](SECURITY.md).
+
+**Authentication: JWT only.** `POST /api/auth/login` returns a short-lived HS256 access token (`JWT_EXPIRES_IN`,
+default 8h) carrying `sub`, `email`, `name`, `role` and, for clients, `clientName`. Every client sends it as
+`Authorization: Bearer <jwt>`; there are no cookies, server sessions or refresh tokens (log in again on expiry).
+Passwords are hashed with scrypt and compared in constant time; a wrong password and an unknown e-mail return the same
+`401 INVALID_CREDENTIALS` in the same time. Deactivated users can't log in, and their existing tokens stop working
+within a minute.
+
+- **Web app:** the token is kept in memory and `sessionStorage` (per tab, gone when the tab closes; never
+  `localStorage` or cookies). The app decodes `exp` to sign out at expiry, signs out on any `401`, and returns to the
+  page you were on via `/login?next=` (only same-origin relative paths are accepted, so it can't be used as an open
+  redirect). Navigation and buttons follow the role, but the API is the authority: a hidden button is a convenience,
+  not a control. The web server sends a nonce-based Content-Security-Policy (`default-src 'self'`, scripts only with
+  the per-request nonce, `connect-src` = self + the API origin, `frame-ancestors 'none'`, `object-src 'none'`),
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, a restrictive
+  `Permissions-Policy`, `X-Frame-Options: DENY`, and HSTS in production.
+- **MCP server:** authenticates as one platform account (`PLATFORM_API_EMAIL`/`PLATFORM_API_PASSWORD`, re-login
+  once on 401, or a pre-issued `PLATFORM_API_TOKEN`); actions are attributed to that account. Its own HTTP endpoint
+  has a separate bearer token (`MCP_AUTH_TOKEN`).
+
+**Authorization: default deny.** A global hook authenticates every `/api/*` route; only health/readiness, login and
+the candidate token routes are public. Identity is read from the token, never from a request body (an `approvedBy`
+in a body is ignored).
+
+| Capability | admin | recruiter | client |
+|---|:-:|:-:|:-:|
+| Jobs: read | all | all | own client only (others: 404) |
+| Jobs: create / change status; sourcing; matches; approve / reject (gate 1) | yes | yes | 403 |
+| Outreach inbox and simulated replies; interviews (scores, revoke link) | yes | yes | 403 |
+| Reports: read | all | all | own, delivered |
+| Report sign-off (gate 2) | yes | yes | 403 |
+| Hiring decision (Hired / Rejected) | yes | yes | own reports |
+| Agent runs, audit logs, pipeline summary | yes | yes | 403 |
+| Gate 2 setting (`PUT /settings/hitl`), users (`/api/users`), candidate erasure, DLQ replay | yes | 403 | 403 |
+
+**Rate limits** (`@fastify/rate-limit`, Redis-backed with BullMQ, in-memory otherwise): global `RATE_LIMIT_MAX` per
+`RATE_LIMIT_WINDOW` per user (per IP when anonymous); login 10 per 15 minutes per IP + e-mail; candidate links 60 per
+minute per IP + token, interview messages 20 per minute per token. Over the limit: `429`, which the web app shows as
+a "slow down" message. Set `TRUST_PROXY` only behind a proxy you control, otherwise clients could spoof their IP.
+
+**Candidate links.** Schedule and interview tokens are random, shown once (in the e-mail) and stored only as SHA-256
+hashes. Schedule links expire after `SCHEDULE_LINK_TTL_HOURS` (72), interview links after `INTERVIEW_LINK_TTL_HOURS`
+(168), and a recruiter can revoke an interview link (`POST /api/interviews/:sessionId/revoke-link`). Dead links
+answer `410` (`LINK_EXPIRED` / `LINK_REVOKED`) and the candidate pages explain what to do.
+
+**Data erasure.** `DELETE /api/candidates/:id` (admin) anonymises a candidate's PII everywhere (profile, outreach
+e-mails, interview transcript, report candidate section) while keeping scores and the audit trail with a tombstone
+(`CANDIDATE_ERASED`). A retention job erases candidates whose matches all ended (`HIRED`/`REJECTED`) more than
+`PII_RETENTION_DAYS` (180) ago. PII is also redacted before any LLM or embedding call, and logs redact
+the `Authorization` header, passwords, tokens and e-mails in request bodies.
+
+**Production checklist**
+
+- Set `JWT_SECRET` (>= 32 random chars, e.g. `openssl rand -hex 48`); the API refuses to start in production without
+  it. Rotating it signs everyone out.
+- Build the web image with `NEXT_PUBLIC_DEMO_MODE=false` (the image default) and never seed demo data
+  (`SEED_ON_START` / `SEED_ON_BOOT` off): the demo users have a published password. Create real users as admin on
+  `/admin/users` (or `POST /api/users`).
+- Set `CORS_ORIGINS` and `WEB_BASE_URL` to the real web origin, and `NEXT_PUBLIC_API_URL` to the public API URL (it
+  is also the CSP `connect-src`).
+- Terminate TLS in front of web and API; set `TRUST_PROXY` to that proxy (hop count or IPs) so rate limits see real
+  client IPs.
+- Give the MCP server its own recruiter account (`PLATFORM_API_EMAIL` / `PLATFORM_API_PASSWORD`) and a strong
+  `MCP_AUTH_TOKEN`.
+
+---
+
 ## Architecture decisions & trade-offs
 
 | Decision | Why | Trade-off / cost | At scale we would… |
@@ -559,7 +690,7 @@ deterministic code that the model cannot override.
 | **MCP server via the public REST API** rather than direct DB access | Same validation, state machines, HITL rules and blind views as the UI; no second write path | An extra hop; MCP can only do what the API exposes | Keep it; add OAuth per user and scoped tokens |
 | **`prisma db push`** instead of migrations | Fast iteration on a take-home | No migration history or safe rollbacks | `prisma migrate` with reviewed SQL, expand/contract migrations |
 | **Simulators** for email and sourcing (25 fictional profiles, inbox simulator) | The demo is self-contained and never contacts real people | Adapters are not exercised against real APIs (an optional live web adapter hook exists) | Real adapters (ATS, email provider, sourcing APIs) behind the same interfaces, with rate limits and consent tracking |
-| **No authentication** in the demo | Keeps the review frictionless | Anyone with network access can act as a recruiter; candidate links rely on unguessable tokens | SSO (OIDC), roles (recruiter / client / admin), tenant isolation |
+| **JWT access tokens only** (no cookies, sessions or refresh tokens), stored per tab in `sessionStorage` | Stateless API, no CSRF surface, one auth path for the web app, MCP and scripts | A stolen token is valid until it expires (deactivation takes up to a minute); XSS could read it, hence the strict nonce CSP; users log in again after `JWT_EXPIRES_IN` | SSO (OIDC) with short-lived tokens + refresh rotation, per-user MCP OAuth, tenant isolation |
 | **Blind matching**: recruiters do not see names at gate 1 | Reduces bias at the moment of the contact decision | Recruiters can't use legitimate context (e.g. a referral) at that step | Keep blind-by-default and add an audited "reveal" action |
 | **Chat-only interview** behind an `InterviewModalityAdapter` | Ships the adaptive logic now; voice and video plug into the same port | No voice/video yet; chat is easier to game (integrity signals help but are heuristic) | Voice (STT/TTS) and WebRTC adapters, proctoring signals as integrity metadata |
 | **Strong vs cheap model routing** per purpose | Quality where it matters (extraction, scoring, drafting) and low latency/cost for classification and planning | Two models to evaluate and monitor; a cheap-tier misclassification is possible | Route on measured eval results, add confidence-based escalation to the strong tier |
@@ -573,12 +704,17 @@ npm test                 # all workspaces (Vitest; infra-free: memory data, memo
 npm run typecheck        # tsc across shared, api, mcp, web
 npm run build            # prisma generate + tsc (api), next build (web)
 npm run smoke            # boots its own memory-mode API on :4199 and walks the whole happy path over real HTTP
-SMOKE_API_URL=http://localhost:4000/api SMOKE_WEB_URL=http://localhost:3000 npm run smoke   # against running servers, incl. 12 web routes
+SMOKE_API_URL=http://localhost:4000/api SMOKE_WEB_URL=http://localhost:3000 npm run smoke   # against running servers, incl. 14 web routes + security headers
 ```
 
-**Results at the time of writing:** 263 tests, all passing: `@platform/shared` 75 (7 files), `@platform/api` 133
-(17 files), `@platform/mcp` 55 (5 files). Smoke: 16 steps passed (17 with the web routes against `npm run dev`).
+**Results at the time of writing:** 300 tests, all passing: `@platform/shared` 75 (7 files), `@platform/api` 164
+(20 files), `@platform/mcp` 61 (5 files). Smoke: 23 steps passed (24 with the web routes and security headers).
 Web production build, `prisma validate` and the MCP live check (stdio, 19 tools) also pass.
+
+The smoke test logs in as each role and checks default-deny along the way: no / garbage token → 401, bad password
+and unknown e-mail → the same 401, recruiter → `/api/users` 403, client → approve / sign-off / pipeline 403, another
+client's job and report → 404, `approvedBy` taken from the token even when the body says otherwise, revoked
+interview link → 410, deactivated user → login 401, and the login rate limit → 429.
 
 | Suite (`apps/api/test/`) | What it proves |
 |---|---|
@@ -603,10 +739,16 @@ budget, routing, refusal/truncation). `apps/mcp` tests run every tool against fi
 read agent traces, …), **2 resources** and **2 prompts** (`triage_approvals`, `job_status_report`). It only calls the
 public REST API, and match data stays blind. Start the API first (`npm run dev:api`).
 
+The MCP server signs in to the API as one account: `PLATFORM_API_EMAIL` + `PLATFORM_API_PASSWORD` (it logs in at
+start-up and again once if the token expires) or a pre-issued `PLATFORM_API_TOKEN`. Approvals and sign-offs are
+recorded under that account, so the tools have no "recruiter" argument. Use a recruiter account (admin for the gate 2
+tool); the demo recruiter works locally.
+
 **Claude Code** (from the repo root):
 
 ```bash
-claude mcp add talent-platform -e PLATFORM_API_URL=http://localhost:4000/api -- npx tsx apps/mcp/src/main.ts
+claude mcp add talent-platform -e PLATFORM_API_URL=http://localhost:4000/api \
+  -e PLATFORM_API_EMAIL=recruiter@demo.test -e PLATFORM_API_PASSWORD=demo-pass-2026 -- npx tsx apps/mcp/src/main.ts
 ```
 
 **Claude Desktop** (`claude_desktop_config.json`, absolute paths):
@@ -617,13 +759,18 @@ claude mcp add talent-platform -e PLATFORM_API_URL=http://localhost:4000/api -- 
     "talent-platform": {
       "command": "node",
       "args": ["/ABSOLUTE/PATH/TO/REPO/node_modules/tsx/dist/cli.mjs", "/ABSOLUTE/PATH/TO/REPO/apps/mcp/src/main.ts"],
-      "env": { "PLATFORM_API_URL": "http://localhost:4000/api", "MCP_RECRUITER": "you@agency.test" }
+      "env": {
+        "PLATFORM_API_URL": "http://localhost:4000/api",
+        "PLATFORM_API_EMAIL": "you@agency.test",
+        "PLATFORM_API_PASSWORD": "your-password"
+      }
     }
   }
 }
 ```
 
-**Over HTTP:** `MCP_TRANSPORT=http MCP_AUTH_TOKEN=change-me npm start -w @platform/mcp`, then
+**Over HTTP:** `npm run build -w @platform/mcp` once (`npm start` runs the bundled `dist/main.js`; the stdio
+commands above use tsx and need no build), then `MCP_TRANSPORT=http MCP_AUTH_TOKEN=change-me npm start -w @platform/mcp`, then
 `claude mcp add --transport http talent-platform http://localhost:4100/mcp --header "Authorization: Bearer change-me"`.
 Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail in
 [`apps/mcp/README.md`](apps/mcp/README.md).
@@ -642,8 +789,12 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
   persistence, an MCP server.
 
 ### Verified (on the development machine: Windows, Node 20)
-- `npm run typecheck` (4 workspaces), `npm test` (263 tests), `npm run build -w @platform/web`, `npx prisma validate`.
-- `npm run smoke` (memory mode, 16 steps) and the same smoke against `npm run dev` including 12 web routes.
+- `npm run typecheck` (4 workspaces), `npm run lint` (0 problems), `npm test` (300 tests), `npm run build` (bundled API,
+  worker and MCP via tsup + Next.js production build), `npx prisma validate`.
+- `npm run smoke` (memory mode, 23 steps incl. the auth/role negative checks) and the same smoke against a running API
+  + production web build including 14 web routes and their security headers.
+- Headless Chrome (CDP) against the production web build: login, `next` redirect (and an open-redirect attempt),
+  role-gated pages and controls, sign-out, expired-session logout, public candidate pages, and **no CSP violations**.
 - MCP live check over stdio against a running API.
 
 ### Not verified (be aware)
@@ -653,7 +804,8 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
   driver typecheck and are written against the same interfaces, but the test suites run on the memory drivers.
 - **Real-LLM mode**: the gateway is unit-tested with fake providers; no end-to-end run against the Anthropic/OpenAI
   APIs was done for this submission, so prompt quality with real models is unmeasured.
-- **Browser E2E**: pages return 200 and the API flows are smoke-tested, but no Playwright run clicks through the UI.
+- **Browser E2E suite**: the auth and role flows were clicked through once in headless Chrome (see Verified), but there
+  is no committed Playwright suite yet, so the full recruiter journey in the browser is not regression-tested.
 - **Dependency advisories**: `npm install` reports 7 high / 1 moderate `npm audit` advisories, all in transitive
   dependencies of `prisma`, `next`, `zod` and `openai`. Every fix requires a major-version upgrade, so they are
   deferred (see Roadmap) rather than force-fixed; none affect the local memory-mode demo.
@@ -663,7 +815,7 @@ Try: *"Triage the pending approvals for the Frontend Engineer job."* More detail
 - Read replica / read models for the dashboards.
 - HNSW (ANN) index for candidate shortlisting at scale.
 - Object storage for resumes, transcripts and attachments.
-- SSO, roles and multi-tenancy; per-user MCP auth.
+- SSO (OIDC), refresh-token rotation and multi-tenancy; per-user MCP OAuth.
 - OpenTelemetry traces and metrics (correlation ids are already in place).
 - `prisma migrate` migrations instead of `db push`.
 - Run the suites against PGlite / testcontainers so the Prisma paths are tested.

@@ -4,12 +4,14 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { FileBarChart, ShieldCheck } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
-import { StatusBadge } from '@/components/ui/badge';
+import { Badge, StatusBadge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState, PageHeader, QueryState } from '@/components/states';
+import { useRole } from '@/components/auth';
+import { permissions } from '@/lib/auth';
 import { useHitlSettings, useJobs, useReports, useSetHitl } from '@/lib/queries';
 import { fmtRelative, pct100, shortId } from '@/lib/utils';
 
@@ -17,12 +19,20 @@ export default function ReportsPage() {
   const reports = useReports();
   const jobs = useJobs();
   const router = useRouter();
+  const role = useRole();
   const jobTitle = (id: string) => jobs.data?.find((j) => j.id === id)?.title ?? `…${shortId(id)}`;
 
   return (
     <>
-      <PageHeader title="Client Feedback Reports" description="Executive briefs synthesized by the ClientFeedbackAgent after each scored interview." />
-      <HitlGateCard />
+      <PageHeader
+        title={role === 'client' ? 'Candidate reports' : 'Client Feedback Reports'}
+        description={
+          role === 'client'
+            ? 'Briefs on interviewed candidates for your open roles. Record your hiring decision on each one.'
+            : 'Executive briefs synthesized by the ClientFeedbackAgent after each scored interview.'
+        }
+      />
+      {role && permissions.operate(role) && <HitlGateCard canEdit={permissions.manageSettings(role)} />}
       <QueryState query={reports} rows={5}>
         {(items) =>
           items.length === 0 ? (
@@ -76,7 +86,8 @@ export default function ReportsPage() {
   );
 }
 
-function HitlGateCard() {
+/** Admins can toggle gate 2; recruiters see its current state read-only. Clients never see it. */
+function HitlGateCard({ canEdit }: { canEdit: boolean }) {
   const settings = useHitlSettings();
   const set = useSetHitl();
   const enabled = settings.data?.gate2Enabled ?? false;
@@ -96,11 +107,14 @@ function HitlGateCard() {
               : 'Off: briefs are delivered to the client portal as soon as they are generated.'}
           </p>
           {settings.error ? <p className="mt-1 text-xs text-destructive">Could not load setting.</p> : null}
+          {!canEdit && <p className="mt-1 text-xs text-muted-foreground">Only an admin can change this setting.</p>}
         </div>
         {settings.isLoading ? (
           <Skeleton className="h-5 w-9 rounded-full" />
-        ) : (
+        ) : canEdit ? (
           <Switch id="hitl-gate2" checked={enabled} disabled={set.isPending || !!settings.error} onCheckedChange={(v) => set.mutate(v)} />
+        ) : (
+          <Badge tone={enabled ? 'green' : 'slate'}>{enabled ? 'On' : 'Off'}</Badge>
         )}
       </CardContent>
     </Card>

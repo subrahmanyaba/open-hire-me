@@ -6,7 +6,6 @@ import { PlatformApiClient } from '../src/api-client';
 import { createPlatformMcpServer } from '../src/server';
 
 export const API_BASE = 'http://api.test/api';
-export const ACTOR = 'test.recruiter@agency.test';
 
 type Recorded = { status: number; body: unknown };
 // Real responses recorded from apps/api (memory mode + seed) by scripts/record-fixtures.ts.
@@ -63,7 +62,7 @@ export const always = (res: Recorded): Route => () => res;
 export async function connect(...routes: Route[]) {
   const mock = mockFetch(...routes);
   const api = new PlatformApiClient({ baseUrl: API_BASE, fetch: mock.fetch, timeoutMs: 2000 });
-  const server = createPlatformMcpServer({ api, config: { apiUrl: API_BASE, timeoutMs: 2000, defaultActor: ACTOR } });
+  const server = createPlatformMcpServer({ api, config: { apiUrl: API_BASE, timeoutMs: 2000 } });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'test-client', version: '0.0.0' });
   await Promise.all([server.connect(serverT), client.connect(clientT)]);

@@ -39,7 +39,7 @@ export class InMemoryJobRepository implements JobRepository {
   }
 
   async list(filter: JobListFilter = {}): Promise<Job[]> {
-    return this.memory.Job.filter((j) => !filter.state || j.state === filter.state)
+    return this.memory.Job.filter((j) => (!filter.state || j.state === filter.state) && (filter.client === undefined || j.client === filter.client))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))
       .slice(0, filter.limit ?? 100)
       .map(clone);

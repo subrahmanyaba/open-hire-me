@@ -3,6 +3,11 @@ import { parseOrThrow } from '@platform/shared';
 import type { OutreachService } from '../domain/outreach-service';
 import { BookSlotSchema, IdParamSchema, ReplyBodySchema, SimulateReplySchema, TokenParamSchema } from '../domain/rules';
 
+/**
+ * Auth: inbox / threads / replies are staff-only (core default roles admin, recruiter; simulated candidate replies
+ * are a recruiter demo tool). The slot picker is public - the schedule token is the candidate's credential - and
+ * rate limited per IP + token.
+ */
 export async function registerOutreachRoutes(app: FastifyInstance, service: OutreachService): Promise<void> {
   // Candidate Inbox Simulator
   app.get('/inbox', async () => ({ items: await service.listInbox() }));
@@ -27,12 +32,12 @@ export async function registerOutreachRoutes(app: FastifyInstance, service: Outr
   });
 
   // Slot picker
-  app.get('/schedule/:token', async (req) => {
+  app.get('/schedule/:token', { config: { public: true, rateLimitPolicy: 'candidate' } }, async (req) => {
     const { token } = parseOrThrow(TokenParamSchema, req.params, 'Invalid token');
     return service.getSchedule(token);
   });
 
-  app.post('/schedule/:token', async (req) => {
+  app.post('/schedule/:token', { config: { public: true, rateLimitPolicy: 'candidate' } }, async (req) => {
     const { token } = parseOrThrow(TokenParamSchema, req.params, 'Invalid token');
     const { slotId } = parseOrThrow(BookSlotSchema, req.body ?? {}, 'Invalid booking request');
     return service.bookSlot(token, slotId);

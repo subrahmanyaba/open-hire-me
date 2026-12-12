@@ -18,14 +18,23 @@ const INSTRUCTIONS = [
 
 export interface CreateServerOptions {
   api?: PlatformApiClient;
-  config: Pick<McpConfig, 'apiUrl' | 'timeoutMs' | 'defaultActor'>;
+  config: Pick<McpConfig, 'apiUrl' | 'timeoutMs'> & Partial<Pick<McpConfig, 'apiToken' | 'apiCredentials'>>;
+}
+
+/** Builds the authenticated REST client from config (PLATFORM_API_TOKEN, or PLATFORM_API_EMAIL + PASSWORD). */
+export function createApiClient(config: CreateServerOptions['config']): PlatformApiClient {
+  return new PlatformApiClient({
+    baseUrl: config.apiUrl,
+    timeoutMs: config.timeoutMs,
+    auth: { token: config.apiToken ?? null, credentials: config.apiCredentials ?? null },
+  });
 }
 
 /** Builds a fully-registered MCP server (not yet connected to a transport). */
 export function createPlatformMcpServer({ api, config }: CreateServerOptions): McpServer {
-  const client = api ?? new PlatformApiClient({ baseUrl: config.apiUrl, timeoutMs: config.timeoutMs });
+  const client = api ?? createApiClient(config);
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
-  registerTools(server, { api: client, defaultActor: config.defaultActor });
+  registerTools(server, { api: client });
   registerResources(server, client);
   registerPrompts(server, client);
   return server;

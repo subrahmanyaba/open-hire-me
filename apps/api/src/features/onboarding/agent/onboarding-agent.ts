@@ -1,5 +1,5 @@
 import {
-  AgentExecution,
+  type AgentExecution,
   BaseAgent,
   defineTool,
   embed,

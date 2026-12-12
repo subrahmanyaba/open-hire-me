@@ -7,7 +7,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { PlatformApiClient } from './api-client';
 import type { McpConfig } from './config';
-import { createPlatformMcpServer } from './server';
+import { createApiClient, createPlatformMcpServer } from './server';
 
 export const MCP_PATH = '/mcp';
 
@@ -36,6 +36,8 @@ export function createMcpHttpServer({ config, api, log = () => {} }: HttpServerO
   if (!config.authToken && !config.allowNoAuth) {
     throw new Error('MCP_TRANSPORT=http requires MCP_AUTH_TOKEN (or MCP_ALLOW_NO_AUTH=true for local experiments).');
   }
+  // One API client (and so one platform login / JWT) shared by every request; never one login per request.
+  const client = api ?? createApiClient(config);
 
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const path = (req.url ?? '/').split('?')[0];
@@ -50,7 +52,7 @@ export function createMcpHttpServer({ config, api, log = () => {} }: HttpServerO
     // Stateless mode: no GET SSE stream and no session DELETE.
     if (req.method !== 'POST') return sendJson(res, 405, rpcError(-32000, 'Method not allowed'), { allow: 'POST' });
 
-    const server = createPlatformMcpServer({ api, config });
+    const server = createPlatformMcpServer({ api: client, config });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       void transport.close();

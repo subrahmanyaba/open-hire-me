@@ -5,14 +5,15 @@
  */
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { ConflictError, createId } from '@platform/shared';
-import type {
-  InterviewMessage,
-  InterviewSession,
-  InterviewSlot,
-  Job,
-  JobMatch,
-  MemoryStore,
-  TxWrites,
+import {
+  tokenHashEquals,
+  type InterviewMessage,
+  type InterviewSession,
+  type InterviewSlot,
+  type Job,
+  type JobMatch,
+  type MemoryStore,
+  type TxWrites,
 } from '../../../core/contracts';
 
 export type SessionPatch = Partial<
@@ -37,7 +38,9 @@ export type SessionPatch = Partial<
 export interface NewSession {
   matchId: string;
   slotId: string | null;
-  interviewToken: string;
+  /** SHA-256 hex of the interview token (raw tokens are never stored). */
+  interviewTokenHash: string;
+  linkExpiresAt: Date | null;
   modality: string;
   maxTurns: number;
 }
@@ -57,10 +60,13 @@ export interface SessionExpectation {
 }
 
 export interface InterviewRepository {
-  findSlotByToken(token: string): Promise<InterviewSlot | null>;
+  findSlotByTokenHash(tokenHash: string): Promise<InterviewSlot | null>;
+  findSlotById(id: string): Promise<InterviewSlot | null>;
   findJob(id: string): Promise<Job | null>;
   findMatch(id: string): Promise<JobMatch | null>;
-  findSessionByToken(token: string): Promise<InterviewSession | null>;
+  findSessionByTokenHash(tokenHash: string): Promise<InterviewSession | null>;
+  /** Sets linkRevokedAt/By once (first revocation wins); returns the row, null when unknown. */
+  revokeLink(id: string, at: Date, by: string): Promise<InterviewSession | null>;
   findSessionByMatch(matchId: string): Promise<InterviewSession | null>;
   findSessionById(id: string): Promise<InterviewSession | null>;
   createSession(data: NewSession): Promise<InterviewSession>;
@@ -89,8 +95,12 @@ export class InMemoryInterviewRepository implements InterviewRepository {
     private readonly clock: () => Date,
   ) {}
 
-  async findSlotByToken(token: string) {
-    const r = this.m.InterviewSlot.find((s) => s.interviewToken === token);
+  async findSlotByTokenHash(tokenHash: string) {
+    const r = this.m.InterviewSlot.find((s) => tokenHashEquals(s.interviewTokenHash, tokenHash));
+    return r ? clone(r) : null;
+  }
+  async findSlotById(id: string) {
+    const r = this.m.InterviewSlot.find((s) => s.id === id);
     return r ? clone(r) : null;
   }
   async findJob(id: string) {
@@ -101,9 +111,15 @@ export class InMemoryInterviewRepository implements InterviewRepository {
     const r = this.m.JobMatch.find((x) => x.id === id);
     return r ? clone(r) : null;
   }
-  async findSessionByToken(token: string) {
-    const r = this.m.InterviewSession.find((s) => s.interviewToken === token);
+  async findSessionByTokenHash(tokenHash: string) {
+    const r = this.m.InterviewSession.find((s) => tokenHashEquals(s.interviewTokenHash, tokenHash));
     return r ? clone(r) : null;
+  }
+  async revokeLink(id: string, at: Date, by: string) {
+    const r = this.m.InterviewSession.find((s) => s.id === id);
+    if (!r) return null;
+    if (!r.linkRevokedAt) Object.assign(r, { linkRevokedAt: at, linkRevokedBy: by, updatedAt: this.clock() });
+    return clone(r);
   }
   async findSessionByMatch(matchId: string) {
     const r = this.m.InterviewSession.find((s) => s.matchId === matchId);
@@ -115,14 +131,17 @@ export class InMemoryInterviewRepository implements InterviewRepository {
   }
 
   async createSession(data: NewSession): Promise<InterviewSession> {
-    const existing = this.m.InterviewSession.find((s) => s.matchId === data.matchId || s.interviewToken === data.interviewToken);
+    const existing = this.m.InterviewSession.find((s) => s.matchId === data.matchId || s.interviewTokenHash === data.interviewTokenHash);
     if (existing) return clone(existing);
     const now = this.clock();
     const row: InterviewSession = {
       id: createId(),
       matchId: data.matchId,
       slotId: data.slotId,
-      interviewToken: data.interviewToken,
+      interviewTokenHash: data.interviewTokenHash,
+      linkExpiresAt: data.linkExpiresAt,
+      linkRevokedAt: null,
+      linkRevokedBy: null,
       status: 'NOT_STARTED',
       modality: data.modality,
       currentTurn: 0,
@@ -229,8 +248,11 @@ export class PrismaInterviewRepository implements InterviewRepository {
     private readonly clock: () => Date = () => new Date(),
   ) {}
 
-  findSlotByToken(token: string) {
-    return this.db.interviewSlot.findUnique({ where: { interviewToken: token } });
+  findSlotByTokenHash(tokenHash: string) {
+    return this.db.interviewSlot.findUnique({ where: { interviewTokenHash: tokenHash } });
+  }
+  findSlotById(id: string) {
+    return this.db.interviewSlot.findUnique({ where: { id } });
   }
   findJob(id: string) {
     return this.db.job.findUnique({ where: { id } });
@@ -238,8 +260,12 @@ export class PrismaInterviewRepository implements InterviewRepository {
   findMatch(id: string) {
     return this.db.jobMatch.findUnique({ where: { id } });
   }
-  findSessionByToken(token: string) {
-    return this.db.interviewSession.findUnique({ where: { interviewToken: token } });
+  findSessionByTokenHash(tokenHash: string) {
+    return this.db.interviewSession.findUnique({ where: { interviewTokenHash: tokenHash } });
+  }
+  async revokeLink(id: string, at: Date, by: string) {
+    await this.db.interviewSession.updateMany({ where: { id, linkRevokedAt: null }, data: { linkRevokedAt: at, linkRevokedBy: by } });
+    return this.findSessionById(id);
   }
   findSessionByMatch(matchId: string) {
     return this.db.interviewSession.findUnique({ where: { matchId } });
@@ -254,7 +280,8 @@ export class PrismaInterviewRepository implements InterviewRepository {
         data: {
           matchId: data.matchId,
           slotId: data.slotId,
-          interviewToken: data.interviewToken,
+          interviewTokenHash: data.interviewTokenHash,
+          linkExpiresAt: data.linkExpiresAt,
           modality: data.modality,
           maxTurns: data.maxTurns,
         },
@@ -263,7 +290,7 @@ export class PrismaInterviewRepository implements InterviewRepository {
       // Lost a create race (unique matchId/token): return the winner.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         const existing =
-          (await this.findSessionByMatch(data.matchId)) ?? (await this.findSessionByToken(data.interviewToken));
+          (await this.findSessionByMatch(data.matchId)) ?? (await this.findSessionByTokenHash(data.interviewTokenHash));
         if (existing) return existing;
       }
       throw err;

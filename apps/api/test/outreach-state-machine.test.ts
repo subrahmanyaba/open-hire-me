@@ -147,7 +147,7 @@ describe('outreach state machine', () => {
 
     t.ctx.advanceTime((t.ctx.config.scheduleLinkTtlHours + 1) * 3_600_000);
     const gone = await get(t, `/schedule/${scheduleToken}`, 410);
-    expect(gone.error.code).toBe('GONE');
+    expect(gone.error.code).toBe('LINK_EXPIRED');
     await post(t, `/schedule/${scheduleToken}`, { slotId: 'whatever' }, 410);
   });
 });

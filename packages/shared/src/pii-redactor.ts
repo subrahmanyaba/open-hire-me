@@ -62,12 +62,12 @@ const BUILTIN_PATTERNS: ReadonlyArray<{ type: RedactionType; pattern: RegExp }> 
   {
     type: 'DOB',
     pattern:
-      /\b(?:d\.?o\.?b\.?|date of birth|birth ?date|born(?: on| in)?)\s*[:\-]?\s*(?:\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|(?:\d{1,2}\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?:\s+\d{1,2})?,?\s+\d{4}|\d{4})\b/gi,
+      /\b(?:d\.?o\.?b\.?|date of birth|birth ?date|born(?: on| in)?)\s*[:-]?\s*(?:\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}|(?:\d{1,2}\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?:\s+\d{1,2})?,?\s+\d{4}|\d{4})\b/gi,
   },
   {
     type: 'AGE',
     pattern:
-      /\b(?:age[d]?\s*[:\-]?\s*\d{1,3}|\d{1,3}\s*(?:-|\s)?(?:years?|yrs?|y\/o)[\s-]*old|\d{1,3}\s*y\/o)\b/gi,
+      /\b(?:age[d]?\s*[:-]?\s*\d{1,3}|\d{1,3}\s*(?:-|\s)?(?:years?|yrs?|y\/o)[\s-]*old|\d{1,3}\s*y\/o)\b/gi,
   },
   {
     type: 'ADDRESS',

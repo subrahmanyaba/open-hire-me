@@ -1,6 +1,7 @@
 import { createId } from '@platform/shared';
 import {
   Outbox,
+  tokenHashEquals,
   type InterviewSlot,
   type Job,
   type JobMatch,
@@ -39,7 +40,7 @@ export interface AddMessageOptions {
   events?: (message: OutreachMessage) => OutboxMessage[];
 }
 
-export type ThreadPatch = Partial<Pick<OutreachThread, 'status' | 'scheduleToken' | 'scheduleTokenExpiresAt' | 'lastMessageAt' | 'subject'>>;
+export type ThreadPatch = Partial<Pick<OutreachThread, 'status' | 'scheduleTokenHash' | 'scheduleTokenExpiresAt' | 'lastMessageAt' | 'subject'>>;
 export type MessagePatch = Partial<Pick<OutreachMessage, 'intent' | 'intentConfidence'>> & { metadata?: Record<string, unknown> | null };
 
 export interface OutreachRepository {
@@ -51,7 +52,8 @@ export interface OutreachRepository {
 
   getThread(id: string): Promise<OutreachThread | null>;
   findThreadByMatch(matchId: string): Promise<OutreachThread | null>;
-  findThreadByScheduleToken(token: string): Promise<OutreachThread | null>;
+  /** Lookup by SHA-256 hash of the schedule token (raw tokens are never stored). */
+  findThreadByScheduleTokenHash(tokenHash: string): Promise<OutreachThread | null>;
   /** Returns null when a thread for this match already exists (unique matchId). */
   createThread(data: NewThread): Promise<OutreachThread | null>;
   updateThread(id: string, patch: ThreadPatch): Promise<OutreachThread>;
@@ -71,7 +73,7 @@ export interface OutreachRepository {
   getSlot(id: string): Promise<InterviewSlot | null>;
   findSlotByMatch(matchId: string): Promise<InterviewSlot | null>;
   /** Compare-and-set booking. Returns null when the slot was already booked (or the match already holds a slot). */
-  bookSlot(slotId: string, matchId: string, interviewToken: string, at: Date): Promise<InterviewSlot | null>;
+  bookSlot(slotId: string, matchId: string, interviewTokenHash: string, at: Date): Promise<InterviewSlot | null>;
   releaseSlot(slotId: string, matchId: string): Promise<void>;
 }
 
@@ -103,8 +105,8 @@ export class InMemoryOutreachRepository implements OutreachRepository {
   async findThreadByMatch(matchId: string) {
     return this.m.OutreachThread.find((t) => t.matchId === matchId) ?? null;
   }
-  async findThreadByScheduleToken(token: string) {
-    return this.m.OutreachThread.find((t) => t.scheduleToken === token) ?? null;
+  async findThreadByScheduleTokenHash(tokenHash: string) {
+    return this.m.OutreachThread.find((t) => tokenHashEquals(t.scheduleTokenHash, tokenHash)) ?? null;
   }
 
   async createThread(data: NewThread) {
@@ -113,7 +115,7 @@ export class InMemoryOutreachRepository implements OutreachRepository {
     const row: OutreachThread = {
       id: createId(),
       ...data,
-      scheduleToken: null,
+      scheduleTokenHash: null,
       scheduleTokenExpiresAt: null,
       lastMessageAt: now,
       createdAt: now,
@@ -191,7 +193,7 @@ export class InMemoryOutreachRepository implements OutreachRepository {
       startsAt: s.startsAt,
       durationMinutes: s.durationMinutes,
       bookedMatchId: null,
-      interviewToken: null,
+      interviewTokenHash: null,
       bookedAt: null,
       createdAt: now,
     }));
@@ -206,18 +208,18 @@ export class InMemoryOutreachRepository implements OutreachRepository {
     return this.m.InterviewSlot.find((s) => s.bookedMatchId === matchId) ?? null;
   }
 
-  async bookSlot(slotId: string, matchId: string, interviewToken: string, at: Date) {
+  async bookSlot(slotId: string, matchId: string, interviewTokenHash: string, at: Date) {
     const slot = this.m.InterviewSlot.find((s) => s.id === slotId);
     if (!slot || slot.bookedMatchId !== null) return null;
     if (this.m.InterviewSlot.some((s) => s.bookedMatchId === matchId)) return null;
     slot.bookedMatchId = matchId;
-    slot.interviewToken = interviewToken;
+    slot.interviewTokenHash = interviewTokenHash;
     slot.bookedAt = at;
     return slot;
   }
 
   async releaseSlot(slotId: string, matchId: string) {
     const slot = this.m.InterviewSlot.find((s) => s.id === slotId && s.bookedMatchId === matchId);
-    if (slot) Object.assign(slot, { bookedMatchId: null, interviewToken: null, bookedAt: null });
+    if (slot) Object.assign(slot, { bookedMatchId: null, interviewTokenHash: null, bookedAt: null });
   }
 }

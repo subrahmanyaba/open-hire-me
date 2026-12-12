@@ -3,7 +3,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { AlertTriangle, ArrowLeft, BadgeCheck, CheckCircle2, History, MessageSquareQuote, Sparkles, ThumbsDown, ThumbsUp, TrendingUp } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BadgeCheck, Link2Off, UserX, CheckCircle2, History, MessageSquareQuote, Sparkles, ThumbsDown, ThumbsUp, TrendingUp } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge, StatusBadge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -12,7 +12,9 @@ import { ScoreBar, ScoreGauge } from '@/components/data-viz';
 import { EmptyState, ErrorState, LoadingState, PageHeader } from '@/components/states';
 import { TraceButton } from '@/components/trace-drawer';
 import { isApiStatus } from '@/lib/api';
-import { useDecision, useInterviewScore, useReport, useSignoff } from '@/lib/queries';
+import { useRole } from '@/components/auth';
+import { permissions } from '@/lib/auth';
+import { useDecision, useEraseCandidate, useInterviewScore, useReport, useRevokeInterviewLink, useSignoff } from '@/lib/queries';
 import type { AuditTrailEntry, ClientReportDetail, HiringDecision } from '@/lib/types';
 import { fmtDateTime, humanize, pct100, shortId } from '@/lib/utils';
 
@@ -47,7 +49,10 @@ export default function ReportDetailPage() {
 
 function ReportDetail({ r }: { r: ClientReportDetail }) {
   const brief = r.brief;
-  const score = useInterviewScore(r.sessionId);
+  const role = useRole();
+  const staff = !!role && permissions.operate(role);
+  // The raw interview score (red flags) is a staff-only endpoint; clients see the brief only.
+  const score = useInterviewScore(r.sessionId, staff);
   const dimensions = brief?.interviewAssessment?.dimensions ?? [];
   const caliber = r.caliberScore ?? brief?.interviewAssessment?.caliberScore ?? null;
   const strengths = brief?.topStrengths ?? [];
@@ -75,7 +80,7 @@ function ReportDetail({ r }: { r: ClientReportDetail }) {
         }
         actions={
           <>
-            <TraceButton filter={{ matchId: r.matchId, label: name }} />
+            {staff && <TraceButton filter={{ matchId: r.matchId, label: name }} />}
             <ReportActions r={r} />
           </>
         }
@@ -262,15 +267,22 @@ function ReportActions({ r }: { r: ClientReportDetail }) {
   const signoff = useSignoff();
   const decision = useDecision();
   const [confirm, setConfirm] = React.useState<HiringDecision | null>(null);
+  const role = useRole();
+  const canSignoff = !!role && permissions.operate(role);
+  const canDecide = !!role && permissions.recordDecision(role);
+  const isAdmin = role === 'admin';
+  const revoke = useRevokeInterviewLink();
+  const erase = useEraseCandidate();
+  const [confirmErase, setConfirmErase] = React.useState(false);
 
   return (
     <>
-      {r.status === 'PENDING_SIGNOFF' && (
+      {r.status === 'PENDING_SIGNOFF' && canSignoff && (
         <Button onClick={() => signoff.mutate({ matchId: r.matchId, reportId: r.id })} loading={signoff.isPending}>
           <BadgeCheck /> Sign off &amp; deliver
         </Button>
       )}
-      {r.status === 'DELIVERED' && !r.decision && (
+      {r.status === 'DELIVERED' && !r.decision && canDecide && (
         <>
           <Button variant="success" onClick={() => setConfirm('HIRED')} disabled={decision.isPending}>
             <ThumbsUp /> Hired
@@ -280,6 +292,35 @@ function ReportActions({ r }: { r: ClientReportDetail }) {
           </Button>
         </>
       )}
+      {canSignoff && r.sessionId && (
+        <Button variant="outline" onClick={() => r.sessionId && revoke.mutate(r.sessionId)} loading={revoke.isPending} title="Make the candidate's interview link stop working">
+          {!revoke.isPending && <Link2Off />} Revoke interview link
+        </Button>
+      )}
+      {isAdmin && (
+        <Button variant="outline" onClick={() => setConfirmErase(true)} disabled={erase.isPending}>
+          <UserX /> Erase candidate data
+        </Button>
+      )}
+      <Dialog open={confirmErase} onOpenChange={setConfirmErase}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Erase this candidate&apos;s personal data?</DialogTitle>
+            <DialogDescription>
+              Name, contact details, e-mails, interview transcript and the report&apos;s candidate section are anonymised everywhere. Scores and the
+              audit trail are kept with a tombstone. This cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button variant="outline">Cancel</Button>
+            </DialogClose>
+            <Button variant="destructive" loading={erase.isPending} onClick={() => erase.mutate(r.candidateId, { onSuccess: () => setConfirmErase(false) })}>
+              Erase
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {r.signedOffBy && (
         <span className="text-xs text-muted-foreground">
           Signed off by {r.signedOffBy} {r.signedOffAt ? `· ${fmtDateTime(r.signedOffAt)}` : ''}
@@ -288,7 +329,7 @@ function ReportActions({ r }: { r: ClientReportDetail }) {
       <Dialog open={confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Record client decision: {confirm === 'HIRED' ? 'Hired' : 'Rejected'}?</DialogTitle>
+            <DialogTitle>Record {role === 'client' ? 'your' : 'client'} decision: {confirm === 'HIRED' ? 'Hired' : 'Rejected'}?</DialogTitle>
             <DialogDescription>This closes the candidate&apos;s pipeline and is recorded in the audit trail.</DialogDescription>
           </DialogHeader>
           <DialogFooter>

@@ -92,7 +92,7 @@ moves to OUTREACH_SENT only when outreach actually sends.)
 | `MATCH_PENDING_APPROVAL` | `{ matchId, jobId, candidateId }` | matching | (UI/audit) |
 | `OUTREACH_APPROVED` | `{ matchId }` | matching (approve route) | outreach |
 | `CANDIDATE_REPLIED` | `{ threadId, messageId }` | outreach (reply route) | outreach worker |
-| `INTERVIEW_SLOT_SELECTED` | `{ matchId, slotId, interviewToken }` | outreach | interview (optional pre-warm) |
+| `INTERVIEW_SLOT_SELECTED` | `{ matchId, slotId }` (no token since 13.5) | outreach | interview (optional pre-warm) |
 | `INTERVIEW_SCORED` | `{ matchId, sessionId }` | interview | client-feedback |
 | `CLIENT_REPORT_DELIVERED` | `{ matchId, reportId }` | client-feedback | (UI/audit) |
 
@@ -104,10 +104,10 @@ Idempotency jobIds: `source:{batchId}`, `match:{jobId}:{sourcedCandidateId}`, `o
 Sourcing triggers: repeatable cron `SOURCING_CRON_EVERY_MS` (default 300000), batch threshold
 `SOURCING_BATCH_THRESHOLD` (default 3 JOB_ONBOARDED since last batch), and manual `POST /api/sourcing/batches/run`.
 
-Interview token handoff: outreach generates `interviewToken` when the candidate picks a slot and stores it on the
-`InterviewSlot` row (`bookedMatchId`, `interviewToken`). The interview feature resolves `/interview/:token` by reading
-`InterviewSlot` and lazily creates the `InterviewSession`. Schedule tokens: `OutreachThread.scheduleToken`, expires after
-`SCHEDULE_LINK_TTL_HOURS` (default 72).
+Interview token handoff: outreach generates `interviewToken` when the candidate picks a slot and stores its SHA-256
+hash on the `InterviewSlot` row (`bookedMatchId`, `interviewTokenHash`). The interview feature resolves
+`/interview/:token` by hashing the token, reading `InterviewSlot` and lazily creates the `InterviewSession`. Schedule
+tokens: `OutreachThread.scheduleTokenHash`, expires after `SCHEDULE_LINK_TTL_HOURS` (default 72). See 13.5.
 
 ## 6. FeatureModule contract
 ```ts
@@ -287,3 +287,147 @@ a real mode without an API key, use `MockLLMProvider` directly (agents only regi
 
 **MCP server** (`apps/mcp`): 19 tools, 2 resources, 2 prompts over stdio or Streamable HTTP (bearer token). It calls
 only the public REST API (`PLATFORM_API_URL`); `test/boundaries.test.ts` forbids importing api/web source.
+
+## 13. Round 3 - authentication, authorization and production hardening (BINDING)
+
+### 13.1 Authentication: JWT only
+- Stateless **JWT access tokens** (HS256, `jose`). No server sessions, no cookies, no refresh tokens: when a
+  token expires the client logs in again.
+- Env: `JWT_SECRET` (>= 32 chars, **required when NODE_ENV=production**; process refuses to start otherwise; in
+  development/test a fixed dev secret is used with a startup warning), `JWT_EXPIRES_IN` (default `8h`),
+  `JWT_ISSUER` (default `open-hire-me`), `JWT_AUDIENCE` (default `open-hire-me-api`).
+- Claims: `sub` (user id), `email`, `name`, `role` (`admin` | `recruiter` | `client`), `clientName`
+  (only for role `client`; equals `Job.client`), `iss`, `aud`, `iat`, `exp`. Verification checks alg, iss, aud, exp.
+- Transport: `Authorization: Bearer <jwt>` only.
+- Passwords: Node `crypto.scrypt` (N=16384,r=8,p=1, 16-byte salt, 64-byte key) stored as
+  `scrypt$N$r$p$saltB64$hashB64`; compared with `timingSafeEqual`. Login failures return a generic 401
+  (`INVALID_CREDENTIALS`) and spend equal time for unknown emails.
+- Endpoints:
+  - `POST /api/auth/login` `{ email, password }` -> `200 { accessToken, tokenType: 'Bearer', expiresIn, user }`
+  - `GET /api/auth/me` -> `{ user }` where `user = { id, email, name, role, clientName|null }`
+  - `GET/POST /api/users` (admin): list / create users; `PATCH /api/users/:id` (admin): role, active flag.
+- `User` model: `id, email (unique, lower-cased), name, role, clientName?, passwordHash, active (default true),
+  lastLoginAt?, createdAt, updatedAt`. Inactive users cannot log in and their tokens are rejected (the auth
+  hook re-loads the user, cached at most 60s).
+- Demo users are seeded **only** by the demo seed (memory mode / SEED_ON_BOOT / prisma seed), never in
+  production unless explicitly seeded: `admin@demo.test`, `recruiter@demo.test`, `client@demo.test`
+  (clientName = the seeded demo job's client), password from `DEMO_USER_PASSWORD` (default `demo-pass-2026`).
+  The boot banner prints them.
+
+### 13.2 Authorization: default deny
+- A global `onRequest` hook in `core/server.ts` authenticates every `/api/*` route. Routes opt out with
+  `config: { public: true }`. Roles per route via `config: { roles: [...] }`. **Default when `roles` is absent:
+  `['admin', 'recruiter']`**. Clients only reach routes that list `'client'` explicitly.
+- `req.user` (typed via Fastify declaration merging) = `{ id, email, name, role, clientName }`.
+- Public routes (no JWT): `GET /health`, `GET /ready`, `POST /api/auth/login`, candidate token routes
+  (`GET/POST /api/schedule/:token`, `GET /api/interview/:token`, `POST /api/interview/:token/start`,
+  `POST /api/interview/:token/messages`). Candidate tokens are the credential for those.
+- Role matrix:
+  - admin: everything, incl. `/api/users`, settings (gate 2 toggle), DLQ replay, data deletion.
+  - recruiter: jobs, sourcing, matches, approve/reject, outreach (incl. simulated candidate replies),
+    interviews, reports sign-off, agent runs, audit logs. NOT users / settings / deletion.
+  - client: read jobs where `job.client === user.clientName`, their delivered reports, and record their
+    HIRED/REJECTED decision for those. Anything else is 403; another client's job is **404** (no existence leak).
+- **Identity comes from the token, never from the body.** `recruiter` fields in approve/reject/sign-off bodies
+  are removed (ignored if sent); `approvedBy`/`rejectedBy`/audit `actor` = `req.user.email`.
+- 401 `UNAUTHENTICATED` (missing/invalid/expired token), 403 `FORBIDDEN` (role). Same `errorBody` shape as today.
+
+### 13.3 Hardening
+- `@fastify/helmet` (API is JSON-only: strict defaults), explicit `bodyLimit` (`API_BODY_LIMIT_BYTES`, default
+  1 MiB), `trustProxy` via `TRUST_PROXY` (default false).
+- `@fastify/rate-limit`: global `RATE_LIMIT_MAX` per `RATE_LIMIT_WINDOW` (default 300 / 1 minute) per IP (per user
+  when authenticated); login 10 / 15 min per IP+email; public candidate routes 60 / min per IP+token, interview
+  messages 20 / min per token. Redis store when `QUEUE_DRIVER=bullmq`, in-memory otherwise.
+  `RATE_LIMIT_ENABLED` (default true; tests set it false except the rate-limit tests).
+- pino `redact`: `req.headers.authorization`, `req.headers.cookie`, `*.password`, `*.passwordHash`,
+  `*.accessToken`, `*.token`, `*.email` inside request bodies.
+- Candidate links: interview tokens get `expiresAt` (`INTERVIEW_LINK_TTL_HOURS`, default 168) and can be
+  revoked (`POST /api/interviews/:sessionId/revoke-link`, recruiter); schedule + interview tokens are stored as
+  SHA-256 hashes (raw token only ever returned once, at creation, to the code that emails it).
+- Privacy: `DELETE /api/candidates/:id` (admin) erases a candidate's PII (anonymises SourcedCandidate, outreach
+  message bodies, interview transcripts, report candidate sections), keeps scores/audit with a tombstone, writes an
+  audit row `CANDIDATE_ERASED`. Retention job: `PII_RETENTION_DAYS` (default 180, 0 = off) erases candidates whose
+  matches are all terminal (REJECTED/HIRED) and older than the window.
+
+### 13.4 Auth & hardening - as built (API)
+- **Code:** `src/core/auth/` (`password.ts` scrypt, `jwt.ts` jose HS256 signer/verifier, `users-repository.ts`
+  prisma|memory via `byMode`, `users-service.ts` login/authenticate/user admin + 60s user cache, `hook.ts`
+  default-deny `onRequest`, `routes.ts` `/auth/*` + `/users`, `rate-limit.ts`). Prisma `User` model + `UserRole`
+  enum; `MemoryStore.User`.
+- **Feature-facing API (`core/contracts.ts`):** `AuthUser`, `UserRole`, `USER_ROLES`, `DEFAULT_ROUTE_ROLES`,
+  `requireUser(req)`, `canSeeClientJob(user, job.client)`; Fastify declaration merging adds `req.user` and route
+  `config: { public?, roles?, rateLimitPolicy?: 'login' | 'candidate' | 'candidate-message' }`. Features never
+  import `@fastify/rate-limit`: they name a policy and core maps it.
+- **Principal from the store, not the claims:** after JWT verification the hook re-loads the user (cache <= 60s,
+  invalidated on `PATCH /users/:id`), so role changes / deactivation apply without waiting for expiry.
+  Admin passes every role check. Unmatched URLs fall through to 404; `OPTIONS` (CORS preflight) is never
+  authenticated. 401 responses carry `WWW-Authenticate: Bearer`.
+- **Deviation:** `GET /api/settings/hitl` is readable by staff (admin + recruiter: the recruiter UI shows the gate
+  state); `PUT /api/settings/hitl` is admin-only.
+- **Identity fields removed from bodies** (ignored if sent): approve/reject `recruiter`, sign-off `recruiter`,
+  decision `decidedBy`, settings `updatedBy`, sourcing `requestedBy`. `POST /jobs` `createdBy` and
+  `PATCH /jobs/:id/status` `actor` are still accepted by the schema but overwritten with `req.user.email`.
+- **Client scoping:** `GET /jobs` filters by `Job.client` in the repository (`JobListFilter.client`);
+  `GET /jobs/:id` -> 404 for other clients; `GET /reports` / `GET /reports/:id` / `POST /reports/:id/decision`
+  only for DELIVERED reports of the client's jobs (else 404). Clients get 403 on everything else.
+- **Extra user-admin rules:** passwords >= 12 chars (`POST /users`, `PATCH` password); `role: client` requires
+  `clientName`; an admin cannot change their own role or deactivate themselves (409); password hashes are never
+  returned; `USER_CREATED` / `USER_UPDATED` audit rows.
+- **Config:** `AppConfig.auth { jwtSecret, jwtSecretIsDevDefault, jwtExpiresIn, jwtIssuer, jwtAudience,
+  demoUserPassword }`, `AppConfig.security { bodyLimitBytes, trustProxy, rateLimit { enabled, max, window } }`.
+  `loadConfig` throws in production when `JWT_SECRET` is missing, < 32 chars or equals the built-in dev secret.
+  `TRUST_PROXY` accepts true/false, a hop count or a CIDR/IP list. `testConfig()` disables rate limiting.
+- **Rate limiting:** global limit keyed `user:<id>` when authenticated else `ip:<ip>`; candidate tokens and login
+  emails are SHA-256 hashed before they become store keys. Redis store (`REDIS_URL`) when `QUEUE_DRIVER=bullmq`,
+  fail-open on Redis errors (`skipOnError`). 429 body: `{ error: { code: 'RATE_LIMITED', message } }`.
+- **Demo users:** `src/core/seed/demo-users.ts`; `DEMO_RECRUITER` is now `recruiter@demo.test` (was
+  `demo.recruiter@agency.test`); `DEMO_ADMIN`, `DEMO_CLIENT` (clientName = `DEMO_JOBS[0].client`, "Acme
+  Payments"). `seedPlatform()` ensures them and drives the API with a recruiter token; the banner lists them
+  (the password is printed only when it is the default).
+- **Tests:** `buildTestApp({ auth })` (default `'recruiter'`) auto-adds a Bearer token to `app.inject` calls that
+  have no `authorization` header; `t.tokenFor(role, { clientName?, email? })`, `t.authHeader(...)`. The users it
+  creates share `TEST_USER_PASSWORD`. `app.routeTable` lists every route (`test/auth.test.ts` asserts every
+  non-public route is 401 without a token and pins the public allow-list).
+
+### 13.5 Candidate links & privacy - as built (API)
+- **Token hashing.** Schedule and interview tokens (`createToken(24)`) are persisted only as SHA-256 hex:
+  `OutreachThread.scheduleTokenHash`, `InterviewSlot.interviewTokenHash`, `InterviewSession.interviewTokenHash`
+  (`hashToken()` / constant-time `tokenHashEquals()` in `core/contracts`; prisma looks up by the unique hash column).
+  The raw token exists in the booking response and in the delivered email only (`OutreachMessage` body + metadata
+  `scheduleUrl` / `interviewUrl` - the email copy is the delivery channel; it is wiped on erasure). Views
+  (`GET /outreach/threads/:id` `scheduleToken`/`scheduleUrl`/`bookedSlot.interviewUrl`, `GET /inbox` `scheduleUrl`,
+  `GET /schedule/:token` `booked.interviewToken|interviewUrl`) recover the link from the delivered message and return
+  it only while its hash is still the live one; hashes are never returned. `INTERVIEW_SLOT_SELECTED` carries no token
+  (pre-warm resolves the slot by id). A slot-link retry never rotates the token under an already-sent email.
+- **Interview link lifetime.** `InterviewSession.linkExpiresAt` = max(booking + `INTERVIEW_LINK_TTL_HOURS` (168),
+  slot end + 24h), computed from the slot even before the session exists. `linkRevokedAt` / `linkRevokedBy`.
+  Candidate routes answer **410 `LINK_EXPIRED`** / **410 `LINK_REVOKED`**; expired schedule links now answer
+  410 `LINK_EXPIRED` (was `GONE`). Staff routes (`/interview/sessions/:id/score`, reports, matches) are unaffected.
+- **`POST /api/interviews/:sessionId/revoke-link`** (roles admin, recruiter; `features/interview/api/link-routes.ts`)
+  -> `200 { sessionId, matchId, status, linkExpiresAt, linkRevokedAt, linkRevokedBy, alreadyRevoked }`; idempotent;
+  audit `INTERVIEW_LINK_REVOKED` (actor = `req.user.email`) written once.
+- **Erasure design: core privacy module** (`src/core/privacy/`: `erasure.ts`, `scrub.ts`, `routes.ts`, `index.ts`).
+  Erasure is a cross-cutting compliance write owned by core (like the outbox): one transaction (prisma) / one
+  synchronous step (memory) over every table, so a candidate is never half-erased and no feature imports another.
+  It is mounted like a FeatureModule (`createPrivacyModule()` in `createFeatureModules()`, name `privacy`, also a
+  `WORKER_FEATURES` value - docker-compose runs it on `worker-pipeline`).
+- **`DELETE /api/candidates/:id`** (role admin) -> `200 { candidateId, erasedAt, alreadyErased, activeMatches, counts }`;
+  404 unknown; a second call returns `alreadyErased: true` and writes nothing. It anonymises: SourcedCandidate
+  (name -> `Erased candidate`, email/profileUrl/headline/location null, externalId `erased:<id>`, rawProfile
+  `{ erased: true }`, provenance scrubbed, embedding + embeddingJson null, **`erasedAt` tombstone**), JobMatch JSON
+  (evidence/redactedProfile/... scrubbed; scores, verdict, state kept), OutreachThread (name/email null, schedule hash
+  cleared), every OutreachMessage body (`[erased]`, metadata dropped, intent kept), InterviewSlot token hash cleared,
+  InterviewSession (link revoked, plan/evidence/summary scrubbed; caliber score + breakdown kept), candidate
+  InterviewMessages (`[erased]`; interviewer turns scrubbed), ClientReport `brief.candidate` -> `{ candidateId,
+  firstName: 'Erased candidate', erased: true }` + transcript highlights dropped, and scrubs identifiers (name, email,
+  links, external id, contact fields of the raw profile) out of AgentRun input/output/toolCalls, AuditLog (rows kept),
+  OutboxEvent, DeadLetter and SourcingBatch stats. Audit row `CANDIDATE_ERASED` (entity SourcedCandidate, actor =
+  `req.user.email`, metadata `{ reason, activeMatches, counts }`, no PII). `dedupeKey` (SHA-256) is kept as a
+  suppression key: sourcing skips erased people and outreach never contacts an erased candidate.
+- **Retention:** `PII_RETENTION_DAYS` (default 180; 0 = off). Repeatable job `pii-retention-sweep` on queue `privacy`
+  (key `pii-retention`, daily) erases candidates (actor `system:pii-retention`, reason `retention`) that are not
+  erased, last seen/updated before the cutoff and whose matches are all terminal (REJECTED / HIRED, or CLIENT_NOTIFIED
+  with a recorded client decision) and untouched since the cutoff; a candidate without matches qualifies once stale.
+- **Schema:** `SourcedCandidate.erasedAt`; `OutreachThread.scheduleToken` -> `scheduleTokenHash`;
+  `InterviewSlot.interviewToken` -> `interviewTokenHash`; `InterviewSession.interviewToken` -> `interviewTokenHash`,
+  + `linkExpiresAt`, `linkRevokedAt`, `linkRevokedBy`. Config: `AppConfig.interviewLinkTtlHours`, `piiRetentionDays`.

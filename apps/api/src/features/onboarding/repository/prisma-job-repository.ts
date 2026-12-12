@@ -27,7 +27,10 @@ export class PrismaJobRepository implements JobRepository {
 
   async list(filter: JobListFilter = {}): Promise<Job[]> {
     return this.db.job.findMany({
-      where: filter.state ? { state: filter.state } : undefined,
+      where: {
+        ...(filter.state ? { state: filter.state } : {}),
+        ...(filter.client !== undefined ? { client: filter.client } : {}),
+      },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: filter.limit ?? 100,
     });

@@ -1,6 +1,7 @@
 import type { EventEnvelope, MemoryQueue } from '@platform/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EVENTS_QUEUE, QUEUES } from '../../../core/contracts';
+import { DEMO_RECRUITER } from '../../../core/seed/demo-data';
 import { buildTestApp, type TestApp } from '../../../../test/helpers';
 import { BACKEND_JD, ML_JD } from '../testing/jds';
 import { DECOMPOSE_TOOL_NAME } from '../agent/prompts';
@@ -60,7 +61,8 @@ describe('onboarding API', () => {
 
     const actions = ctx.memory.AuditLog.filter((a) => a.entityId === job.id).map((a) => a.action);
     expect(actions).toEqual(['JOB_CREATED', 'JOB_ONBOARDED']);
-    expect(ctx.memory.AuditLog[0]!.actor).toBe('rita@recruit.test');
+    // Identity comes from the JWT (default test user), never from the body's createdBy.
+    expect(ctx.memory.AuditLog[0]!.actor).toBe(DEMO_RECRUITER);
   });
 
   it('GET /jobs lists newest first with state filter; GET /jobs/:id returns criteria + rubric; 404 for unknown', async () => {
@@ -119,7 +121,7 @@ describe('onboarding API', () => {
       ['PAUSED', 'ACTIVE_SOURCING'],
       ['ACTIVE_SOURCING', 'CLOSED'],
     ]);
-    expect(changes[0]).toMatchObject({ actor: 'rita', metadata: { reason: 'client hold' } });
+    expect(changes[0]).toMatchObject({ actor: DEMO_RECRUITER, metadata: { reason: 'client hold' } });
     // resuming from PAUSED is not a new onboarding
     expect(publishedEvents(ctx, 'JOB_ONBOARDED')).toHaveLength(1);
   });

@@ -35,7 +35,7 @@ describe('startWorkers with a subset of features', () => {
     const ctx = createTestContext({ config: { workerFeatures: ['outreach', 'interview'] } });
     const handle = await startWorkers(ctx);
     expect(handle.features).toEqual(['outreach', 'interview']);
-    expect(handle.declared).toEqual(['onboarding', 'sourcing', 'matching', 'client-feedback']);
+    expect(handle.declared).toEqual(['onboarding', 'sourcing', 'matching', 'client-feedback', 'privacy']);
 
     // matching runs elsewhere: its delivery waits in its own queue instead of being processed (or lost) here.
     await ctx.eventBus.publish(EVENTS.SOURCING_BATCH_COMPLETED, { batchId: 'b1', jobIds: [], sourcedCandidateIds: [] });

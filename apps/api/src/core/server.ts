@@ -1,16 +1,40 @@
 import cors from '@fastify/cors';
-import Fastify, { LogController, type FastifyError, type FastifyInstance } from 'fastify';
+import helmet from '@fastify/helmet';
+import Fastify, { LogController, type FastifyError, type FastifyInstance, type HTTPMethods } from 'fastify';
 import { ZodError } from 'zod';
 import { createId, formatZodIssues, runWithCorrelation, sanitizeCorrelationId } from '@platform/shared';
 import { createFeatureModules } from './container';
 import type { FeatureContext, FeatureModule } from './contracts';
-import type { CoreLogger } from './logger';
+import { registerAuthHook } from './auth/hook';
+import { registerRateLimit } from './auth/rate-limit';
+import { registerAuthRoutes } from './auth/routes';
+import { UsersService } from './auth/users-service';
+import { LOG_REDACT_PATHS, REDACT_CENSOR, type CoreLogger } from './logger';
 import { registerObservabilityRoutes } from './observability/routes';
 
 export interface BuildServerOptions {
   features?: FeatureModule[];
   /** true = Fastify's pino logger at LOG_LEVEL (default info); false = silent. */
   logger?: boolean;
+  /** Destination for the pino logger (tests capture log lines with it). Default stdout. */
+  logStream?: { write(line: string): void };
+}
+
+/** One registered route (collected by buildServer; tests iterate it to prove default-deny coverage). */
+export interface RouteTableEntry {
+  method: string;
+  url: string;
+  public: boolean;
+  roles: readonly string[] | undefined;
+}
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    /** Every route registered on this server (HEAD/OPTIONS shadows excluded). */
+    routeTable: RouteTableEntry[];
+    /** User administration + login service (section 13). */
+    users: UsersService;
+  }
 }
 
 interface ErrorBody {
@@ -42,8 +66,18 @@ type MaybeContainer = FeatureContext & { log?: CoreLogger; useLogger?: (l: CoreL
 
 export async function buildServer(ctx: FeatureContext, options: BuildServerOptions = {}): Promise<FastifyInstance> {
   const container = ctx as MaybeContainer;
+  const security = ctx.config.security;
   const app = Fastify({
-    logger: options.logger ? { level: process.env.LOG_LEVEL || 'info' } : false,
+    logger: options.logger
+      ? {
+          level: process.env.LOG_LEVEL || 'info',
+          redact: { paths: LOG_REDACT_PATHS, censor: REDACT_CENSOR },
+          ...(options.logStream ? { stream: options.logStream } : {}),
+        }
+      : false,
+    bodyLimit: security.bodyLimitBytes,
+    // A hop count is valid at runtime (proxy-addr) but missing from Fastify's option types.
+    trustProxy: security.trustProxy as boolean | string | string[],
     ajv: { customOptions: { coerceTypes: 'array', removeAdditional: false } },
     // Correlation id = Fastify request id: taken from `x-correlation-id` when it is header-safe, else generated.
     // Every req.log child logger carries it as `correlationId`.
@@ -53,6 +87,22 @@ export async function buildServer(ctx: FeatureContext, options: BuildServerOptio
   });
   // Core components (relay, queues, event bus) log through Fastify's pino logger from now on.
   if (options.logger) container.useLogger?.(app.log as unknown as CoreLogger);
+  if (ctx.config.auth.jwtSecretIsDevDefault && ctx.config.nodeEnv !== 'test') {
+    const warnLog: CoreLogger | undefined = options.logger ? (app.log as unknown as CoreLogger) : container.log;
+    warnLog?.warn(
+      'JWT_SECRET is not set: using the built-in DEVELOPMENT secret. Tokens are forgeable - never run like this in production.',
+    );
+  }
+
+  const routeTable: RouteTableEntry[] = [];
+  app.decorate('routeTable', routeTable);
+  app.addHook('onRoute', (route) => {
+    const methods = (Array.isArray(route.method) ? route.method : [route.method]) as HTTPMethods[];
+    for (const method of methods) {
+      if (method === 'HEAD' || method === 'OPTIONS') continue;
+      routeTable.push({ method, url: route.url, public: route.config?.public === true, roles: route.config?.roles });
+    }
+  });
 
   // Run the rest of the request inside the correlation id (AsyncLocalStorage): agent runs, audit rows,
   // outbox rows and queue jobs created by this request all carry it.
@@ -82,6 +132,15 @@ export async function buildServer(ctx: FeatureContext, options: BuildServerOptio
     exposedHeaders: [CORRELATION_HEADER],
     credentials: true,
   });
+
+  // JSON-only API: helmet's strict defaults (CSP default-src 'self', nosniff, frameguard, HSTS, no x-powered-by...).
+  await app.register(helmet, { global: true });
+
+  // Authentication + default-deny authorization, then rate limiting (keyed per user once authenticated).
+  const users = new UsersService(ctx);
+  app.decorate('users', users);
+  registerAuthHook(app, users);
+  await registerRateLimit(app, ctx.config);
 
   app.setErrorHandler((err: unknown, req, reply) => {
     if (err instanceof ZodError) {
@@ -118,6 +177,7 @@ export async function buildServer(ctx: FeatureContext, options: BuildServerOptio
   await app.register(
     async (api) => {
       await registerObservabilityRoutes(api, ctx);
+      await registerAuthRoutes(api, users);
       for (const feature of features) {
         await api.register(async (scope) => feature.registerRoutes(scope, ctx));
       }

@@ -3,6 +3,9 @@
  * connects an SDK client and calls get_pipeline_summary, list_pending_approvals and get_match against a running API.
  *
  *   PLATFORM_API_URL=http://localhost:4000/api npx tsx scripts/live-check.ts
+ *
+ * Auth: uses PLATFORM_API_TOKEN or PLATFORM_API_EMAIL/PLATFORM_API_PASSWORD when set; otherwise falls back to the
+ * seeded demo recruiter (recruiter@demo.test / DEMO_USER_PASSWORD, default demo-pass-2026) - dev/demo API only.
  */
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -13,12 +16,17 @@ const appDir = fileURLToPath(new URL('..', import.meta.url));
 const tsxCli = fileURLToPath(new URL('../../../node_modules/tsx/dist/cli.mjs', import.meta.url));
 const text = (r: CallToolResult) => r.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
 
+function authEnv(): Record<string, string> {
+  if (process.env.PLATFORM_API_TOKEN || process.env.PLATFORM_API_EMAIL) return {};
+  return { PLATFORM_API_EMAIL: 'recruiter@demo.test', PLATFORM_API_PASSWORD: process.env.DEMO_USER_PASSWORD || 'demo-pass-2026' };
+}
+
 async function main() {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [tsxCli, 'src/main.ts'],
     cwd: appDir,
-    env: { ...(process.env as Record<string, string>), MCP_TRANSPORT: 'stdio' },
+    env: { ...(process.env as Record<string, string>), ...authEnv(), MCP_TRANSPORT: 'stdio' },
     stderr: 'inherit',
   });
   const client = new Client({ name: 'live-check', version: '0' });

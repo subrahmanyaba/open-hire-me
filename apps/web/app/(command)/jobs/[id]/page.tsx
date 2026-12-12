@@ -14,6 +14,8 @@ import { MatchesTable } from '@/components/matches-table';
 import { EmptyState, ErrorState, LoadingState, PageHeader } from '@/components/states';
 import { TraceButton } from '@/components/trace-drawer';
 import { isApiStatus } from '@/lib/api';
+import { useRole } from '@/components/auth';
+import { permissions } from '@/lib/auth';
 import { useJob, useMatches, useSetJobStatus } from '@/lib/queries';
 import { MATCH_STATES, type Job, type JobState, type MatchState } from '@/lib/types';
 import { statusLabel } from '@/lib/status';
@@ -56,6 +58,9 @@ function JobDetail({ job }: { job: Job }) {
   const c = job.criteria ?? {};
   // Rubric weights are normalized (sum to 1); `label` and `criterion` are aliases.
   const rubric = job.rubric ?? [];
+  const role = useRole();
+  // Clients get a read-only view of their own job: no state controls, traces or match list (all staff-only APIs).
+  const staff = !!role && permissions.operate(role);
 
   return (
     <>
@@ -72,10 +77,12 @@ function JobDetail({ job }: { job: Job }) {
           </span>
         }
         actions={
-          <>
-            <TraceButton filter={{ jobId: job.id, label: job.title }} />
-            <StateControls job={job} />
-          </>
+          staff ? (
+            <>
+              <TraceButton filter={{ jobId: job.id, label: job.title }} />
+              <StateControls job={job} />
+            </>
+          ) : undefined
         }
       />
 
@@ -89,7 +96,7 @@ function JobDetail({ job }: { job: Job }) {
       <Tabs defaultValue="criteria">
         <TabsList>
           <TabsTrigger value="criteria">Criteria</TabsTrigger>
-          <TabsTrigger value="matches">Matches</TabsTrigger>
+          {staff && <TabsTrigger value="matches">Matches</TabsTrigger>}
           <TabsTrigger value="jd">Raw JD</TabsTrigger>
         </TabsList>
 
@@ -156,9 +163,11 @@ function JobDetail({ job }: { job: Job }) {
           </p>
         </TabsContent>
 
-        <TabsContent value="matches">
-          <JobMatches jobId={job.id} />
-        </TabsContent>
+        {staff && (
+          <TabsContent value="matches">
+            <JobMatches jobId={job.id} />
+          </TabsContent>
+        )}
 
         <TabsContent value="jd">
           <Card>

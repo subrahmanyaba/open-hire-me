@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- any is the deliberate existential type for heterogeneous tool registries/definitions (unknown would break parameter variance). */
 import { performance } from 'node:perf_hooks';
 import { errorMessage } from './errors';
 import { createId } from './ids';
@@ -156,6 +157,7 @@ export abstract class BaseAgent<I, O> {
       try {
         await this.deps.agentRuns.log(record);
       } catch (logErr) {
+        // eslint-disable-next-line no-console -- last resort: the AgentRun logger itself failed
         console.error(`[agent:${this.name}] failed to write AgentRun`, logErr);
       }
     }

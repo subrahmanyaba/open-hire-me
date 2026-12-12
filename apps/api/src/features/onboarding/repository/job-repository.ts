@@ -11,6 +11,8 @@ export interface NewJob {
 
 export interface JobListFilter {
   state?: JobState;
+  /** Exact Job.client match (client-user scoping). */
+  client?: string;
   limit?: number;
 }
 

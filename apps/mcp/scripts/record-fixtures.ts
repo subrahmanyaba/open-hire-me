@@ -3,18 +3,21 @@
  * importing apps/api. Read-only: it only issues GETs plus requests that the API rejects (400/404/409).
  *
  *   PLATFORM_API_URL=http://localhost:4000/api npx tsx scripts/record-fixtures.ts
+ *
+ * Signs in as PLATFORM_API_EMAIL/PLATFORM_API_PASSWORD (default: the seeded demo recruiter) - dev/demo API only.
  */
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { normalizeApiUrl } from '../src/config';
 
 const base = normalizeApiUrl(process.env.PLATFORM_API_URL);
+let token = '';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function call(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
   const res = await fetch(`${base}${path}`, {
     method,
-    headers: body ? { 'content-type': 'application/json' } : {},
+    headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, body: await res.json() };
@@ -40,6 +43,12 @@ const shrinkRuns = (r: { status: number; body: { items: Record<string, unknown>[
 });
 
 async function main() {
+  const login = await call('POST', '/auth/login', {
+    email: process.env.PLATFORM_API_EMAIL || 'recruiter@demo.test',
+    password: process.env.PLATFORM_API_PASSWORD || process.env.DEMO_USER_PASSWORD || 'demo-pass-2026',
+  });
+  if (login.status !== 200) throw new Error(`login failed: HTTP ${login.status}`);
+  token = login.body.accessToken;
   const jobs = await call('GET', '/jobs');
   const job = await call('GET', `/jobs/${jobs.body.items[0].id}`);
   const batches = await call('GET', '/sourcing/batches');
@@ -68,9 +77,9 @@ async function main() {
       notFound: await call('GET', '/matches/does-not-exist'),
       validation: await call('POST', '/jobs', { title: 'X', client: '', rawDescription: 'too short' }),
       conflict: advanced
-        ? await call('POST', `/matches/${advanced.id}/approve`, { recruiter: 'fixture.recorder@agency.test' })
+        ? await call('POST', `/matches/${advanced.id}/approve`, {})
         : null,
-      invalidTransition: await call('PATCH', `/jobs/${jobs.body.items[0].id}/status`, { status: 'DRAFT', actor: 'fixture' }),
+      invalidTransition: await call('PATCH', `/jobs/${jobs.body.items[0].id}/status`, { status: 'DRAFT' }),
     },
   };
   const out = fileURLToPath(new URL('../test/fixtures/api.json', import.meta.url));

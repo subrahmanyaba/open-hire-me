@@ -315,7 +315,8 @@ export interface ScheduleInfo {
   candidateFirstName: string;
   expiresAt: string;
   slots: SlotView[];
-  booked: (SlotView & { interviewToken: string | null; interviewUrl: string }) | null;
+  /** interviewToken / interviewUrl are null when the raw link is no longer recoverable (e.g. the candidate was erased). */
+  booked: (SlotView & { interviewToken: string | null; interviewUrl: string | null }) | null;
 }
 
 export interface ScheduleBooking {

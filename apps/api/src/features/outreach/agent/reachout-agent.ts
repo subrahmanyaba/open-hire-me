@@ -44,11 +44,15 @@ function contextMessage(payload: Record<string, unknown>): string {
   return `<context>\n${JSON.stringify(payload, null, 2)}\n</context>`;
 }
 
-function parseContext(message: string): Record<string, any> | null {
+// Mock-only: free-form JSON embedded by this agent's own prompt builder.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockContext = Record<string, any>;
+
+function parseContext(message: string): MockContext | null {
   const m = /<context>\s*([\s\S]*?)\s*<\/context>/.exec(message);
   if (!m) return null;
   try {
-    return JSON.parse(m[1]!) as Record<string, any>;
+    return JSON.parse(m[1]!) as MockContext;
   } catch {
     return null;
   }

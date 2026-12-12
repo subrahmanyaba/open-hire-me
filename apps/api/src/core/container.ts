@@ -33,6 +33,7 @@ import { createSourcingFeature } from '../features/sourcing/index';
 import { testConfig } from './config';
 import { createJsonLogger, createSwappableLogger, type CoreLogger, type LogLevel } from './logger';
 import { createOutboxRelay, type OutboxRelay } from './outbox/relay';
+import { createPrivacyModule } from './privacy/index';
 import {
   createMemoryStore,
   EVENTS_QUEUE,
@@ -45,7 +46,7 @@ import {
   type MemoryStore,
 } from './contracts';
 
-/** Every feature module, in pipeline order. server.ts and workers.ts consume this list. */
+/** Every feature module, in pipeline order (+ the core privacy module). server.ts and workers.ts consume this list. */
 export function createFeatureModules(): FeatureModule[] {
   return [
     createOnboardingFeature(),
@@ -54,6 +55,8 @@ export function createFeatureModules(): FeatureModule[] {
     createOutreachFeature(),
     createInterviewFeature(),
     createClientFeedbackFeature(),
+    // Core module (not a feature): candidate erasure route + PII retention cron.
+    createPrivacyModule(),
   ];
 }
 
@@ -376,6 +379,7 @@ export function createTestContext(overrides: TestContextOverrides = {}): TestCon
   let now = new Date(overrides.now ?? TEST_NOW).getTime();
   const clock = () => new Date(now);
   const llm = overrides.llm ?? new MockLLMProvider();
+  // eslint-disable-next-line prefer-const -- assigned below, after the queue's onError closure has captured it
   let containerRef: Container | undefined;
   const queue = createMemoryQueueFactory({
     enableTimers: false,

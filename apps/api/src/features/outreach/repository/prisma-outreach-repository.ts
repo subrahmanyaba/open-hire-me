@@ -29,8 +29,9 @@ export class PrismaOutreachRepository implements OutreachRepository {
   findThreadByMatch(matchId: string) {
     return this.db.outreachThread.findUnique({ where: { matchId } });
   }
-  findThreadByScheduleToken(token: string) {
-    return this.db.outreachThread.findUnique({ where: { scheduleToken: token } });
+  findThreadByScheduleTokenHash(tokenHash: string) {
+    // Indexed equality lookup on the hash: no raw token ever reaches the database.
+    return this.db.outreachThread.findUnique({ where: { scheduleTokenHash: tokenHash } });
   }
 
   async createThread(data: NewThread) {
@@ -115,11 +116,11 @@ export class PrismaOutreachRepository implements OutreachRepository {
     return this.db.interviewSlot.findUnique({ where: { bookedMatchId: matchId } });
   }
 
-  async bookSlot(slotId: string, matchId: string, interviewToken: string, at: Date) {
+  async bookSlot(slotId: string, matchId: string, interviewTokenHash: string, at: Date) {
     try {
       const res = await this.db.interviewSlot.updateMany({
         where: { id: slotId, bookedMatchId: null },
-        data: { bookedMatchId: matchId, interviewToken, bookedAt: at },
+        data: { bookedMatchId: matchId, interviewTokenHash, bookedAt: at },
       });
       if (res.count !== 1) return null;
     } catch (err) {
@@ -132,7 +133,7 @@ export class PrismaOutreachRepository implements OutreachRepository {
   async releaseSlot(slotId: string, matchId: string) {
     await this.db.interviewSlot.updateMany({
       where: { id: slotId, bookedMatchId: matchId },
-      data: { bookedMatchId: null, interviewToken: null, bookedAt: null },
+      data: { bookedMatchId: null, interviewTokenHash: null, bookedAt: null },
     });
   }
 }

@@ -12,7 +12,11 @@ export interface DemoJobInput {
   createdBy?: string;
 }
 
-export const DEMO_RECRUITER = 'demo.recruiter@agency.test';
+/** Demo users (docs/CONTRACTS.md section 13.1) - seeded by the demo seed only; see demo-users.ts. */
+export const DEMO_ADMIN = 'admin@demo.test';
+export const DEMO_RECRUITER = 'recruiter@demo.test';
+export const DEMO_CLIENT = 'client@demo.test';
+export const DEFAULT_DEMO_USER_PASSWORD = 'demo-pass-2026';
 
 export const DEMO_JOBS: DemoJobInput[] = [
   {

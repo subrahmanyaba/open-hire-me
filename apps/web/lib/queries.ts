@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { api, errorMessage, isApiStatus } from './api';
+import { api, errorMessage, isApiStatus, type CreateUserInput, type ManagedUser } from './api';
 import type { CreateJobInput, HiringDecision, JobState, MatchState, ReplyIntent, TraceFilter } from './types';
 
 /** Polling intervals (ms) for live views. */
@@ -28,11 +28,12 @@ export const qk = {
   hitl: ['settings', 'hitl'] as const,
   agentRuns: (f: TraceFilter) => ['agent-runs', f.jobId ?? '', f.candidateId ?? '', f.batchId ?? '', f.matchId ?? ''] as const,
   audit: (entityId?: string) => ['audit', entityId ?? ''] as const,
+  users: ['users'] as const,
 };
 
-/** Don't retry 4xx responses (404/410 are meaningful states, not transient failures). */
+/** Don't retry 4xx responses (404/410 are meaningful states, 401/403 need a new login, 429 needs a pause). */
 function retry(count: number, err: unknown) {
-  if (isApiStatus(err, 400, 401, 403, 404, 409, 410)) return false;
+  if (isApiStatus(err, 400, 401, 403, 404, 409, 410, 429)) return false;
   return count < 2;
 }
 
@@ -40,7 +41,8 @@ const base = { retry };
 
 // ---------------- Queries ----------------
 export const useHealth = () => useQuery({ ...base, queryKey: qk.health, queryFn: api.health, refetchInterval: 30_000 });
-export const useSummary = () => useQuery({ ...base, queryKey: qk.summary, queryFn: api.pipelineSummary, refetchInterval: POLL.live });
+export const useSummary = (enabled = true) =>
+  useQuery({ ...base, queryKey: qk.summary, queryFn: api.pipelineSummary, enabled, refetchInterval: enabled ? POLL.live : false });
 export const useJobs = (poll = false) =>
   useQuery({ ...base, queryKey: qk.jobs, queryFn: api.jobs.list, refetchInterval: poll ? POLL.normal : false });
 export const useJob = (id: string) =>
@@ -80,12 +82,13 @@ export const useSchedule = (token: string) =>
   useQuery({ ...base, queryKey: qk.schedule(token), queryFn: () => api.schedule.get(token), enabled: !!token });
 export const useInterview = (token: string) =>
   useQuery({ ...base, queryKey: qk.interview(token), queryFn: () => api.interview.get(token), enabled: !!token });
-export const useInterviewScore = (sessionId: string | null | undefined) =>
-  useQuery({ ...base, queryKey: qk.score(sessionId ?? ''), queryFn: () => api.interview.score(sessionId as string), enabled: !!sessionId });
+export const useInterviewScore = (sessionId: string | null | undefined, enabled = true) =>
+  useQuery({ ...base, queryKey: qk.score(sessionId ?? ''), queryFn: () => api.interview.score(sessionId as string), enabled: enabled && !!sessionId });
 export const useReports = () => useQuery({ ...base, queryKey: qk.reports, queryFn: api.reports.list, refetchInterval: POLL.live });
 export const useReport = (id: string) =>
   useQuery({ ...base, queryKey: qk.report(id), queryFn: () => api.reports.get(id), enabled: !!id, refetchInterval: POLL.normal });
-export const useHitlSettings = () => useQuery({ ...base, queryKey: qk.hitl, queryFn: api.settings.hitl });
+export const useHitlSettings = (enabled = true) => useQuery({ ...base, queryKey: qk.hitl, queryFn: api.settings.hitl, enabled });
+export const useUsers = () => useQuery({ ...base, queryKey: qk.users, queryFn: api.users.list });
 export const useAgentRuns = (f: TraceFilter, enabled = true, limit = 100) =>
   useQuery({
     ...base,
@@ -235,5 +238,57 @@ export function useSetHitl() {
       });
     },
     onError: onError('Could not update setting'),
+  });
+}
+
+export function useCreateUser() {
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: (input: CreateUserInput) => api.users.create(input),
+    onSuccess: (u) => {
+      toast.success('User created', { description: `${u.email} can now sign in as ${u.role}.` });
+      void invalidate(qk.users);
+    },
+    onError: onError('Could not create user'),
+  });
+}
+
+export function useUpdateUser() {
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: Partial<Pick<ManagedUser, 'role' | 'active'>> }) => api.users.update(id, patch),
+    onSuccess: (u, v) => {
+      if (v.patch.active !== undefined) toast.success(v.patch.active ? 'User activated' : 'User deactivated', { description: u.email });
+      else toast.success('Role updated', { description: `${u.email} is now ${u.role}.` });
+      void invalidate(qk.users);
+    },
+    onError: onError('Could not update user'),
+  });
+}
+
+export function useRevokeInterviewLink() {
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: (sessionId: string) => api.interview.revokeLink(sessionId),
+    onSuccess: () => {
+      toast.success('Interview link revoked', { description: 'The candidate link now answers "no longer valid".' });
+      void invalidate(qk.reports, ['audit']);
+    },
+    onError: onError('Could not revoke the link'),
+  });
+}
+
+export function useEraseCandidate() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (candidateId: string) => api.eraseCandidate(candidateId),
+    onSuccess: (res) => {
+      toast.success(res?.alreadyErased ? 'Candidate was already erased' : 'Candidate personal data erased', {
+        description: 'Scores and the audit trail are kept with a tombstone.',
+      });
+      // Erasure touches matches, threads, transcripts and reports: refetch everything.
+      void qc.invalidateQueries();
+    },
+    onError: onError('Erasure failed'),
   });
 }

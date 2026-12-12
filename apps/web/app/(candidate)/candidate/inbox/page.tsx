@@ -10,11 +10,21 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { EmptyState, ErrorState, LoadingState } from '@/components/states';
 import { findAppLink, Linkify } from '@/components/linkify';
+import { RequireAuth } from '@/components/auth';
 import { useInbox, useReply, useSimulateReply, useThread } from '@/lib/queries';
 import type { InboxThread, OutreachMessage, ReplyIntent } from '@/lib/types';
 import { cn, fmtDateTime, fmtRelative } from '@/lib/utils';
 
+/** The simulator reads every outreach thread and fakes candidate replies, so it is a staff-only tool. */
 export default function CandidateInboxPage() {
+  return (
+    <RequireAuth roles={['admin', 'recruiter']}>
+      <CandidateInbox />
+    </RequireAuth>
+  );
+}
+
+function CandidateInbox() {
   const inbox = useInbox();
   const [selected, setSelected] = React.useState<string | null>(null);
   const threads = inbox.data ?? [];
@@ -212,11 +222,21 @@ function Composer({ threadId, disabled }: { threadId: string; disabled: boolean 
   const simulate = useSimulateReply(threadId);
   const [body, setBody] = React.useState('');
   const busy = reply.isPending || simulate.isPending;
+  // Synchronous guard: isPending only flips after a re-render, so two quick Ctrl+Enter presses (or Enter + click)
+  // could otherwise both reach mutate() and send the reply twice.
+  const sending = React.useRef(false);
 
-  const send = (e: React.FormEvent) => {
+  const send = (e: React.FormEvent | React.KeyboardEvent) => {
     e.preventDefault();
-    if (!body.trim()) return;
-    reply.mutate(body.trim(), { onSuccess: () => setBody('') });
+    const text = body.trim();
+    if (!text || disabled || busy || sending.current) return;
+    sending.current = true;
+    reply.mutate(text, {
+      onSuccess: () => setBody(''),
+      onSettled: () => {
+        sending.current = false;
+      },
+    });
   };
 
   return (
@@ -252,7 +272,7 @@ function Composer({ threadId, disabled }: { threadId: string; disabled: boolean 
             disabled={disabled}
             placeholder={disabled ? 'This conversation is closed.' : 'Write a reply… (⌘/Ctrl + Enter to send)'}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(e);
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.repeat) send(e);
             }}
           />
         </div>

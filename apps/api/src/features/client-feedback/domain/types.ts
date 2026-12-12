@@ -145,13 +145,13 @@ export interface ClientBrief {
 // HTTP schemas
 // ---------------------------------------------------------------------------
 
-export const SignoffBody = z.object({ recruiter: z.string().trim().min(1, 'recruiter is required'), note: z.string().optional() });
+// Actor identities (signed off by, decided by, updated by) come from the JWT, never from the body.
+export const SignoffBody = z.object({ note: z.string().max(2000).optional() });
 export const DecisionBody = z.object({
   decision: z.enum(['HIRED', 'REJECTED']),
-  decidedBy: z.string().trim().min(1).optional(),
-  note: z.string().optional(),
+  note: z.string().max(2000).optional(),
 });
-export const HitlSettingsBody = z.object({ gate2Enabled: z.boolean(), updatedBy: z.string().optional() });
+export const HitlSettingsBody = z.object({ gate2Enabled: z.boolean() });
 export const ListReportsQuery = z.object({
   status: z.enum(['DRAFT', 'PENDING_SIGNOFF', 'DELIVERED']).optional(),
   jobId: z.string().optional(),

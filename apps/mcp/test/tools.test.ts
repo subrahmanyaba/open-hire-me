@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { ACTOR, always, connect, fx, on, type Call } from './helpers';
+import { always, connect, fx, on, type Call } from './helpers';
 
 const ok = (body: unknown, status = 200) => ({ status, body });
 const job = fx.job.body;
@@ -87,26 +87,26 @@ const cases: Case[] = [
     expect: {
       method: 'POST',
       path: '/api/jobs',
-      body: { title: 'Staff Engineer', client: 'Acme', rawDescription: 'x'.repeat(60), constraints: { location: 'Berlin', remote: 'HYBRID', minYears: 5 }, createdBy: ACTOR },
+      body: { title: 'Staff Engineer', client: 'Acme', rawDescription: 'x'.repeat(60), constraints: { location: 'Berlin', remote: 'HYBRID', minYears: 5 } },
     },
     reply: ok({ ...job, onboardingError: null }, 201),
     text: /Created job/,
   },
-  { tool: 'set_job_status', args: { jobId: job.id, status: 'PAUSED', reason: 'client hold' }, expect: { method: 'PATCH', path: `/api/jobs/${job.id}/status`, body: { status: 'PAUSED', actor: ACTOR, reason: 'client hold' } }, reply: ok({ ...job, state: 'PAUSED' }), text: /is now PAUSED/ },
-  { tool: 'run_sourcing_batch', args: { jobIds: [job.id] }, expect: { method: 'POST', path: '/api/sourcing/batches/run', body: { jobIds: [job.id], requestedBy: ACTOR } }, reply: ok({ ...batch, status: 'PENDING' }, 201), text: /Started sourcing batch/ },
-  { tool: 'run_sourcing_batch', args: {}, expect: { method: 'POST', path: '/api/sourcing/batches/run', body: { requestedBy: ACTOR } }, reply: ok(batch, 201), text: /Started sourcing batch/ },
+  { tool: 'set_job_status', args: { jobId: job.id, status: 'PAUSED', reason: 'client hold' }, expect: { method: 'PATCH', path: `/api/jobs/${job.id}/status`, body: { status: 'PAUSED', reason: 'client hold' } }, reply: ok({ ...job, state: 'PAUSED' }), text: /is now PAUSED/ },
+  { tool: 'run_sourcing_batch', args: { jobIds: [job.id] }, expect: { method: 'POST', path: '/api/sourcing/batches/run', body: { jobIds: [job.id] } }, reply: ok({ ...batch, status: 'PENDING' }, 201), text: /Started sourcing batch/ },
+  { tool: 'run_sourcing_batch', args: {}, expect: { method: 'POST', path: '/api/sourcing/batches/run', body: {} }, reply: ok(batch, 201), text: /Started sourcing batch/ },
   { tool: 'list_sourcing_batches', args: { limit: 2 }, expect: { method: 'GET', path: '/api/sourcing/batches', query: { limit: '2' } }, reply: fx.batches, text: /Sourcing batches/ },
   { tool: 'get_sourcing_batch', args: { batchId: batch.id }, expect: { method: 'GET', path: `/api/sourcing/batches/${batch.id}` }, reply: fx.batch, text: new RegExp(batch.id) },
   { tool: 'list_pending_approvals', args: { jobId: job.id }, expect: { method: 'GET', path: '/api/matches', query: { jobId: job.id, state: 'PENDING_HITL_APPROVAL' } }, reply: fx.pendingMatches, text: /Pending approvals \(2\)/ },
   { tool: 'get_match', args: { matchId: match.id }, expect: { method: 'GET', path: `/api/matches/${match.id}` }, reply: fx.match, text: /Overall \d+\/100/ },
-  { tool: 'approve_match', args: { matchId: match.id, recruiter: 'r@agency.test', note: 'great fit' }, expect: { method: 'POST', path: `/api/matches/${match.id}/approve`, body: { recruiter: 'r@agency.test', note: 'great fit' } }, reply: ok({ ...match, approvedBy: 'r@agency.test' }), text: /Approved match/ },
-  { tool: 'reject_match', args: { matchId: match.id, recruiter: 'r@agency.test', reason: 'no NLP' }, expect: { method: 'POST', path: `/api/matches/${match.id}/reject`, body: { recruiter: 'r@agency.test', reason: 'no NLP' } }, reply: ok({ ...match, state: 'REJECTED' }), text: /Rejected match .* REJECTED/ },
+  { tool: 'approve_match', args: { matchId: match.id, note: 'great fit' }, expect: { method: 'POST', path: `/api/matches/${match.id}/approve`, body: { note: 'great fit' } }, reply: ok({ ...match, approvedBy: 'recruiter@demo.test' }), text: /Approved match .* as recruiter@demo\.test/ },
+  { tool: 'reject_match', args: { matchId: match.id, reason: 'no NLP' }, expect: { method: 'POST', path: `/api/matches/${match.id}/reject`, body: { reason: 'no NLP' } }, reply: ok({ ...match, state: 'REJECTED' }), text: /Rejected match .* REJECTED/ },
   { tool: 'list_reports', args: { status: 'PENDING_SIGNOFF', jobId: job.id }, expect: { method: 'GET', path: '/api/reports', query: { status: 'PENDING_SIGNOFF', jobId: job.id } }, reply: fx.reports, text: /Reports \(1\)/ },
   { tool: 'get_report', args: { reportId: report.id }, expect: { method: 'GET', path: `/api/reports/${report.id}` }, reply: fx.report, text: /Report .* for match/ },
-  { tool: 'signoff_report', args: { reportId: report.matchId, recruiter: 'r@agency.test' }, expect: { method: 'POST', path: `/api/reports/${report.matchId}/signoff`, body: { recruiter: 'r@agency.test' } }, reply: ok({ ...report, status: 'DELIVERED' }), text: /Signed off .* DELIVERED/ },
-  { tool: 'record_hiring_decision', args: { reportId: report.id, decision: 'HIRED' }, expect: { method: 'POST', path: `/api/reports/${report.id}/decision`, body: { decision: 'HIRED', decidedBy: 'client' } }, reply: ok({ ...report, decision: 'HIRED' }), text: /Recorded decision HIRED/ },
+  { tool: 'signoff_report', args: { reportId: report.matchId }, expect: { method: 'POST', path: `/api/reports/${report.matchId}/signoff`, body: {} }, reply: ok({ ...report, status: 'DELIVERED' }), text: /Signed off .* DELIVERED/ },
+  { tool: 'record_hiring_decision', args: { reportId: report.id, decision: 'HIRED' }, expect: { method: 'POST', path: `/api/reports/${report.id}/decision`, body: { decision: 'HIRED' } }, reply: ok({ ...report, decision: 'HIRED' }), text: /Recorded decision HIRED/ },
   { tool: 'get_hitl_settings', args: {}, expect: { method: 'GET', path: '/api/settings/hitl' }, reply: fx.hitl, text: /gate 2 is (ENABLED|DISABLED)/ },
-  { tool: 'set_hitl_gate2', args: { enabled: false }, expect: { method: 'PUT', path: '/api/settings/hitl', body: { gate2Enabled: false, updatedBy: ACTOR } }, reply: ok({ gate2Enabled: false }), text: /now DISABLED/ },
+  { tool: 'set_hitl_gate2', args: { enabled: false }, expect: { method: 'PUT', path: '/api/settings/hitl', body: { gate2Enabled: false } }, reply: ok({ gate2Enabled: false }), text: /now DISABLED/ },
   { tool: 'get_pipeline_summary', args: {}, expect: { method: 'GET', path: '/api/pipeline/summary' }, reply: fx.pipelineSummary, text: /Matches: .*PENDING_HITL_APPROVAL=/ },
   { tool: 'get_agent_trace', args: { jobId: job.id, batchId: 'b1', limit: 3 }, expect: { method: 'GET', path: '/api/agent-runs', query: { jobId: job.id, batchId: 'b1', limit: '3' } }, reply: fx.agentRuns, text: /Agent runs/ },
 ];
@@ -154,7 +154,7 @@ describe('request mapping', () => {
     ctx = await connect(always(fx.job));
     const res = await ctx.callTool('create_job', { title: 'X', client: 'Acme', rawDescription: 'short' });
     expect(res.isError).toBe(true);
-    const res2 = await ctx.callTool('approve_match', { matchId: match.id });
+    const res2 = await ctx.callTool('reject_match', { matchId: match.id }); // reason is required
     expect(res2.isError).toBe(true);
     expect(ctx.calls).toHaveLength(0);
   });
@@ -172,7 +172,7 @@ describe('error mapping', () => {
 
   it('maps 409 CONFLICT (approve a non-pending match) with details', async () => {
     ctx = await connect(always(fx.errors.conflict));
-    const res = await ctx.callTool('approve_match', { matchId: 'm1', recruiter: 'r@agency.test' });
+    const res = await ctx.callTool('approve_match', { matchId: 'm1' });
     expect(res.isError).toBe(true);
     expect(ctx.textOf(res)).toMatch(/409 CONFLICT: Match is OUTREACH_SENT/);
     expect(ctx.textOf(res)).toContain('"state":"OUTREACH_SENT"');

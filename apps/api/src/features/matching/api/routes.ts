@@ -2,14 +2,16 @@
  * HITL gate 1 HTTP API (prefix /api is applied by core):
  *   GET  /matches?jobId=&state=&limit=   -> { items: MatchView[] }
  *   GET  /matches/:id                    -> MatchView (redacted profile, evidence, rubric scores, verdict, fairness notes)
- *   POST /matches/:id/approve {recruiter, note?}  -> MatchView   (409 if not pending / already approved)
- *   POST /matches/:id/reject  {recruiter, reason} -> MatchView   (409 if not awaiting review)
+ *   POST /matches/:id/approve {note?}    -> MatchView   (409 if not pending / already approved)
+ *   POST /matches/:id/reject  {reason}   -> MatchView   (409 if not awaiting review)
+ * Auth: staff only (core default roles admin, recruiter). approvedBy / rejectedBy = the token's email; a
+ * `recruiter` field in the body is ignored.
  * Review is blind: views expose the redacted profile only, never the candidate's name or contact details.
  */
 import type { FastifyInstance } from 'fastify';
 import { NotFoundError, parseOrThrow, zId } from '@platform/shared';
 import { z } from 'zod';
-import { MATCH_STATES, type Job, type JobMatch, type MatchState } from '../../../core/contracts';
+import { MATCH_STATES, requireUser, type Job, type JobMatch, type MatchState } from '../../../core/contracts';
 import type { MatchingRepository } from '../repository/matching-repository';
 import type { MatchingService } from '../workers/matching-service';
 
@@ -19,8 +21,8 @@ const ListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(200),
 });
 const IdParams = z.object({ id: zId });
-const ApproveBody = z.object({ recruiter: z.string().trim().min(1), note: z.string().trim().max(2000).optional() });
-const RejectBody = z.object({ recruiter: z.string().trim().min(1), reason: z.string().trim().min(1).max(2000) });
+const ApproveBody = z.object({ note: z.string().trim().max(2000).optional() });
+const RejectBody = z.object({ reason: z.string().trim().min(1).max(2000) });
 
 function obj(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -87,12 +89,12 @@ export async function registerMatchingRoutes(app: FastifyInstance, repo: Matchin
   app.post('/matches/:id/approve', async (req) => {
     const { id } = parseOrThrow(IdParams, req.params);
     const body = parseOrThrow(ApproveBody, req.body ?? {}, 'Invalid body');
-    return view(await service.approve(id, body.recruiter, body.note ?? null));
+    return view(await service.approve(id, requireUser(req).email, body.note ?? null));
   });
 
   app.post('/matches/:id/reject', async (req) => {
     const { id } = parseOrThrow(IdParams, req.params);
     const body = parseOrThrow(RejectBody, req.body ?? {}, 'Invalid body');
-    return view(await service.reject(id, body.recruiter, body.reason));
+    return view(await service.reject(id, requireUser(req).email, body.reason));
   });
 }

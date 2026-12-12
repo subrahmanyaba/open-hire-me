@@ -4,7 +4,7 @@
  */
 import { expect } from 'vitest';
 import type { InjectOptions } from 'fastify';
-import { DEMO_JOBS, DEMO_RECRUITER, strongAnswerScript, type DemoJobInput } from '../src/core/seed/demo-data';
+import { DEMO_JOBS, strongAnswerScript, type DemoJobInput } from '../src/core/seed/demo-data';
 import type { TestApp } from './helpers';
 
 // Loosely-typed JSON payloads (tests assert on the fields they care about).
@@ -46,7 +46,7 @@ export async function pendingMatches(t: TestApp, jobId?: string): Promise<Json[]
 export const matchState = async (t: TestApp, matchId: string) => (await get(t, `/matches/${matchId}`)).state as string;
 
 export async function approve(t: TestApp, matchId: string): Promise<Json> {
-  const m = await post(t, `/matches/${matchId}/approve`, { recruiter: DEMO_RECRUITER, note: 'Strong evidence' }, 200);
+  const m = await post(t, `/matches/${matchId}/approve`, { note: 'Strong evidence' }, 200);
   await t.ctx.settle();
   return m;
 }

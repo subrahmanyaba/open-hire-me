@@ -4,7 +4,12 @@
  *
  * Conventions mirrored from the API:
  *  - every route lives under `/api`; list endpoints return `{ items: T[] }`, single resources the object itself;
- *  - errors are `{ error: { code, message, details? } }` with 400 / 404 / 409 / 410 status codes.
+ *  - errors are `{ error: { code, message, details? } }` with 400 / 401 / 403 / 404 / 409 / 410 / 429 status codes;
+ *  - every non-public route needs `Authorization: Bearer <jwt>` (§13). Identity (approvedBy, signedOffBy, audit actor)
+ *    comes from that token, so no request body carries a recruiter / actor field.
+ *
+ * Auth: either a pre-issued JWT (`token`) or `email` + `password`, exchanged at POST /api/auth/login on first use and
+ * re-exchanged once when the API answers 401 (expired token). Credentials and tokens are never logged or put in errors.
  */
 
 export type JobState = 'DRAFT' | 'ACTIVE_SOURCING' | 'PAUSED' | 'CLOSED';
@@ -57,7 +62,6 @@ export interface CreateJobInput {
     minYears?: number | null;
     salaryRange?: { min?: number; max?: number; currency?: string; period?: 'YEAR' | 'MONTH' | 'HOUR' } | string | null;
   };
-  createdBy?: string;
 }
 
 export interface SourcingBatch {
@@ -192,9 +196,35 @@ export class PlatformApiError extends Error {
 type Query = Record<string, string | number | boolean | undefined | null>;
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT';
 
+export type Role = 'admin' | 'recruiter' | 'client';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: Role;
+  clientName: string | null;
+}
+
+export interface LoginResult {
+  accessToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number | string;
+  user: AuthUser;
+}
+
+/** How the client authenticates to the API. Both fields of `credentials` are required together. */
+export interface PlatformApiAuth {
+  /** Pre-issued JWT (PLATFORM_API_TOKEN). Used as-is; cannot be refreshed. */
+  token?: string | null;
+  /** Service account (PLATFORM_API_EMAIL / PLATFORM_API_PASSWORD); logs in lazily and once more after a 401. */
+  credentials?: { email: string; password: string } | null;
+}
+
 export interface PlatformApiClientOptions {
   baseUrl: string;
   timeoutMs?: number;
+  auth?: PlatformApiAuth;
   /** Injected for tests; defaults to the global fetch. */
   fetch?: typeof fetch;
 }
@@ -209,11 +239,52 @@ export class PlatformApiClient {
   readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly credentials: { email: string; password: string } | null;
+  private token: string | null;
+  private loginInFlight: Promise<string> | null = null;
+  /** The identity the API resolved for the current token (set after a credentials login). */
+  user: AuthUser | null = null;
 
   constructor(opts: PlatformApiClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.timeoutMs = opts.timeoutMs ?? 30_000;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.token = opts.auth?.token?.trim() || null;
+    const c = opts.auth?.credentials;
+    this.credentials = c && c.email && c.password ? { email: c.email, password: c.password } : null;
+  }
+
+  /** 'token' | 'credentials' | 'none' - for start-up diagnostics (never exposes the secret itself). */
+  get authMode(): 'token' | 'credentials' | 'none' {
+    if (this.credentials) return 'credentials';
+    return this.token ? 'token' : 'none';
+  }
+
+  /**
+   * Exchanges the configured credentials for a JWT. Concurrent callers share one in-flight login.
+   * Throws PlatformApiError (401 INVALID_CREDENTIALS, 429, network...) on failure.
+   */
+  async login(): Promise<AuthUser> {
+    if (!this.credentials) {
+      throw new PlatformApiError(401, 'NO_CREDENTIALS', 'PLATFORM_API_EMAIL and PLATFORM_API_PASSWORD are not configured.');
+    }
+    if (!this.loginInFlight) {
+      const { email, password } = this.credentials;
+      this.loginInFlight = this.send<LoginResult>('POST', '/auth/login', { body: { email, password }, auth: false })
+        .then((res) => {
+          if (!res || typeof res.accessToken !== 'string' || !res.accessToken) {
+            throw new PlatformApiError(502, 'BAD_RESPONSE', 'Login succeeded but no accessToken was returned.');
+          }
+          this.token = res.accessToken;
+          this.user = res.user ?? null;
+          return res.accessToken;
+        })
+        .finally(() => {
+          this.loginInFlight = null;
+        });
+    }
+    await this.loginInFlight;
+    return this.user as AuthUser;
   }
 
   url(path: string, query?: Query): string {
@@ -227,15 +298,32 @@ export class PlatformApiClient {
     return s ? `${url}?${s}` : url;
   }
 
+  /** Authenticated request: logs in first when only credentials are configured, and re-logs in once on a 401. */
   async request<T>(method: Method, path: string, opts: { body?: unknown; query?: Query } = {}): Promise<T> {
+    if (!this.token && this.credentials) await this.login();
+    try {
+      return await this.send<T>(method, path, { ...opts, auth: true });
+    } catch (err) {
+      if (err instanceof PlatformApiError && err.status === 401 && this.credentials) {
+        this.token = null;
+        await this.login();
+        return this.send<T>(method, path, { ...opts, auth: true });
+      }
+      throw err;
+    }
+  }
+
+  private async send<T>(method: Method, path: string, opts: { body?: unknown; query?: Query; auth: boolean }): Promise<T> {
     const hasBody = method !== 'GET';
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const headers: Record<string, string> = hasBody ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' };
+    if (opts.auth && this.token) headers.authorization = `Bearer ${this.token}`;
     let res: Response;
     try {
       res = await this.fetchImpl(this.url(path, opts.query), {
         method,
-        headers: hasBody ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
+        headers,
         body: hasBody ? JSON.stringify(opts.body ?? {}) : undefined,
         signal: controller.signal,
       });
@@ -283,6 +371,7 @@ export class PlatformApiClient {
 
   // ---- core / observability ----
   health = () => this.request<Record<string, unknown>>('GET', '/health');
+  me = () => this.request<{ user: AuthUser }>('GET', '/auth/me');
   pipelineSummary = () => this.request<PipelineSummary>('GET', '/pipeline/summary');
   agentRuns = (filter: AgentRunFilter = {}) => this.items<AgentRun>('/agent-runs', { ...filter });
 
@@ -290,36 +379,30 @@ export class PlatformApiClient {
   listJobs = (filter: { state?: JobState; limit?: number } = {}) => this.items<Job>('/jobs', filter);
   getJob = (id: string) => this.request<Job>('GET', `/jobs/${enc(id)}`);
   createJob = (input: CreateJobInput) => this.request<Job>('POST', '/jobs', { body: input });
-  setJobStatus = (id: string, status: JobState, actor: string, reason?: string) =>
-    this.request<Job>('PATCH', `/jobs/${enc(id)}/status`, { body: { status, actor, ...(reason ? { reason } : {}) } });
+  setJobStatus = (id: string, status: JobState, reason?: string) =>
+    this.request<Job>('PATCH', `/jobs/${enc(id)}/status`, { body: { status, ...(reason ? { reason } : {}) } });
 
   // ---- sourcing ----
-  runSourcingBatch = (requestedBy: string, jobIds?: string[]) =>
-    this.request<SourcingBatch>('POST', '/sourcing/batches/run', {
-      body: jobIds?.length ? { jobIds, requestedBy } : { requestedBy },
-    });
+  runSourcingBatch = (jobIds?: string[]) =>
+    this.request<SourcingBatch>('POST', '/sourcing/batches/run', { body: jobIds?.length ? { jobIds } : {} });
   listSourcingBatches = (limit?: number) => this.items<SourcingBatch>('/sourcing/batches', { limit });
   getSourcingBatch = (id: string) => this.request<SourcingBatch>('GET', `/sourcing/batches/${enc(id)}`);
 
   // ---- matching (HITL gate 1) ----
   listMatches = (filter: { jobId?: string; state?: MatchState; limit?: number } = {}) => this.items<MatchView>('/matches', filter);
   getMatch = (id: string) => this.request<MatchView>('GET', `/matches/${enc(id)}`);
-  approveMatch = (id: string, recruiter: string, note?: string) =>
-    this.request<MatchView>('POST', `/matches/${enc(id)}/approve`, { body: { recruiter, ...(note ? { note } : {}) } });
-  rejectMatch = (id: string, recruiter: string, reason: string) =>
-    this.request<MatchView>('POST', `/matches/${enc(id)}/reject`, { body: { recruiter, reason } });
+  approveMatch = (id: string, note?: string) =>
+    this.request<MatchView>('POST', `/matches/${enc(id)}/approve`, { body: note ? { note } : {} });
+  rejectMatch = (id: string, reason: string) => this.request<MatchView>('POST', `/matches/${enc(id)}/reject`, { body: { reason } });
 
   // ---- client-feedback (HITL gate 2) ----
   listReports = (filter: { status?: ReportStatus; jobId?: string } = {}) => this.items<ReportListItem>('/reports', filter);
   /** id may be a reportId or a matchId. */
   getReport = (id: string) => this.request<ReportDetail>('GET', `/reports/${enc(id)}`);
-  signoffReport = (id: string, recruiter: string, note?: string) =>
-    this.request<Record<string, unknown>>('POST', `/reports/${enc(id)}/signoff`, { body: { recruiter, ...(note ? { note } : {}) } });
-  recordDecision = (id: string, decision: HiringDecision, decidedBy: string, note?: string) =>
-    this.request<Record<string, unknown>>('POST', `/reports/${enc(id)}/decision`, {
-      body: { decision, decidedBy, ...(note ? { note } : {}) },
-    });
+  signoffReport = (id: string, note?: string) =>
+    this.request<Record<string, unknown>>('POST', `/reports/${enc(id)}/signoff`, { body: note ? { note } : {} });
+  recordDecision = (id: string, decision: HiringDecision, note?: string) =>
+    this.request<Record<string, unknown>>('POST', `/reports/${enc(id)}/decision`, { body: { decision, ...(note ? { note } : {}) } });
   getHitlSettings = () => this.request<HitlSettings>('GET', '/settings/hitl');
-  setHitlGate2 = (gate2Enabled: boolean, updatedBy: string) =>
-    this.request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled, updatedBy } });
+  setHitlGate2 = (gate2Enabled: boolean) => this.request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled } });
 }

@@ -1,17 +1,46 @@
 name: agentic-talent-platform
 
-# Full stack: Postgres (+pgvector), Redis (AOF persistence), the HTTP API, two worker groups (same image,
+# Full stack: Postgres (+pgvector), Redis (password + AOF persistence), the HTTP API, two worker groups (same image,
 # different command), the web app, and an optional MCP server (`docker compose --profile mcp up`).
 #
-#   docker compose up --build                    # web :3000, api :4000
+# Secrets are never hard-coded here: POSTGRES_PASSWORD, REDIS_PASSWORD and JWT_SECRET must be set in `.env`
+# (compose refuses to start otherwise). Create a local-demo `.env` with:
+#
+#   printf 'POSTGRES_PASSWORD=%s\nREDIS_PASSWORD=%s\nJWT_SECRET=%s\nSEED_ON_START=true\nNEXT_PUBLIC_DEMO_MODE=true\n' \
+#     "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 48)" > .env
+#
+#   docker compose up --build                    # web http://localhost:3000, api http://localhost:4000/api
 #   MCP_AUTH_TOKEN=... docker compose --profile mcp up --build   # + MCP server :4100
+#
+# Use hex secrets (as above): POSTGRES_PASSWORD / REDIS_PASSWORD are embedded in connection URLs.
+# Only web and api publish ports, bound to PUBLISH_HOST (default 127.0.0.1). Postgres and Redis stay internal.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '5'
+
+# Hardening shared by the Node services (non-root user comes from the images).
+x-node-service: &node-service
+  restart: unless-stopped
+  init: true
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
 
 x-api-env: &api-env
   NODE_ENV: production
   DATA_DRIVER: prisma
-  DATABASE_URL: postgresql://platform:platform@postgres:5432/platform?schema=public
+  DATABASE_URL: postgresql://platform:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/platform?schema=public
   QUEUE_DRIVER: bullmq
-  REDIS_URL: redis://redis:6379
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 chars)}
+  JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+  TRUST_PROXY: ${TRUST_PROXY:-false}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
   MOCK_LLM_MODE: ${MOCK_LLM_MODE:-true}
   LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
   LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-none}
@@ -32,87 +61,128 @@ x-api-env: &api-env
   WEB_BASE_URL: ${WEB_BASE_URL:-http://localhost:3000}
 
 x-worker: &worker
+  <<: *node-service
   build:
     context: .
     dockerfile: apps/api/Dockerfile
-  command: ["npx", "tsx", "src/worker.ts"]
-  restart: unless-stopped
-  # Start after the API is healthy: the API container owns `prisma db push` and the demo seed.
+  # Bundled worker entrypoint (no tsx, no HTTP server, no migrations: the api container owns those).
+  command: ['node', '--enable-source-maps', 'dist/worker.js']
+  # The image's HEALTHCHECK probes the API's HTTP port; workers have none.
+  healthcheck:
+    disable: true
+  # Start after the API is healthy: the API container applies migrations (and the optional demo seed).
   depends_on:
     api:
       condition: service_healthy
     redis:
       condition: service_healthy
+  deploy:
+    resources:
+      limits:
+        cpus: '1.0'
+        memory: 768M
 
 services:
   postgres:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: platform
-      POSTGRES_PASSWORD: platform
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: platform
-    ports:
-      - "5432:5432"
+    # Not published: only the api and workers reach it on the compose network. For host access during development
+    # add a docker-compose.override.yml with `ports: ["127.0.0.1:5432:5432"]`.
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      test: ['CMD-SHELL', 'pg_isready -U platform -d platform']
       interval: 5s
       timeout: 5s
       retries: 20
+    shm_size: 256m
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1G
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *logging
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     # AOF persistence: queued jobs, retries and delayed jobs survive a Redis restart.
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
-    ports:
-      - "6379:6379"
+    # The password is read from the environment by the shell (`$$` escapes compose interpolation) so it does not
+    # appear in the compose config's command line. noeviction: BullMQ must never lose keys under memory pressure.
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
     volumes:
       - redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
       interval: 5s
       timeout: 3s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
 
   # HTTP only. Writes go to Postgres (+ OutboxEvent rows); an outbox relay here and in each worker publishes them
   # to Redis (rows are claimed with FOR UPDATE SKIP LOCKED, so several relays are safe).
+  # Entrypoint: `prisma migrate deploy` -> optional idempotent demo seed (SEED_ON_START) -> node dist/main.js.
   api:
+    <<: *node-service
     build:
       context: .
       dockerfile: apps/api/Dockerfile
-    restart: unless-stopped
     environment:
       <<: *api-env
-      RUN_WORKERS: "false"
+      RUN_WORKERS: 'false'
       API_HOST: 0.0.0.0
       API_PORT: 4000
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-      SEED_ON_START: ${SEED_ON_START:-true}
+      MIGRATE_ON_START: ${MIGRATE_ON_START:-true}
+      # Demo data + demo users. Off by default; the documented local .env one-liner turns it on.
+      SEED_ON_START: ${SEED_ON_START:-false}
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:-demo-pass-2026}
+    # The browser calls the API directly (NEXT_PUBLIC_API_URL), so it is published, on loopback by default.
     ports:
-      - "4000:4000"
+      - '${PUBLISH_HOST:-127.0.0.1}:${API_PUBLISH_PORT:-4000}:4000'
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
-      # /api/ready pings Postgres + Redis and reports the LLM gateway's circuit state.
-      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:4000/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      # Readiness: /api/ready pings Postgres + Redis and reports the LLM gateway's circuit state.
+      test:
+        [
+          'CMD-SHELL',
+          'node -e "fetch(''http://127.0.0.1:4000/api/ready'').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"',
+        ]
       interval: 10s
       timeout: 5s
       retries: 30
       start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 768M
 
   # Batch agents: JD decomposition, sourcing (cron + threshold), matching, client reports.
   worker-pipeline:
     <<: *worker
     environment:
       <<: *api-env
-      WORKER_FEATURES: onboarding,sourcing,matching,client-feedback
+      WORKER_FEATURES: onboarding,sourcing,matching,client-feedback,privacy
 
   # Latency-sensitive agents: outreach replies and the live interview.
   worker-realtime:
@@ -122,41 +192,60 @@ services:
       WORKER_FEATURES: outreach,interview
 
   web:
+    <<: *node-service
     build:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
-    restart: unless-stopped
+        # Inlined into the browser bundle at build time: the API URL as the *browser* sees it.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api}
+        # true lists the seeded demo accounts on /login (local demo only; pair it with SEED_ON_START=true).
+        NEXT_PUBLIC_DEMO_MODE: ${NEXT_PUBLIC_DEMO_MODE:-false}
     environment:
       NODE_ENV: production
       PORT: 3000
       HOSTNAME: 0.0.0.0
     ports:
-      - "3000:3000"
+      - '${PUBLISH_HOST:-127.0.0.1}:${WEB_PUBLISH_PORT:-3000}:3000'
     depends_on:
       api:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
 
   # MCP server (Streamable HTTP) for Claude Desktop / Claude Code. Talks only to the public REST API.
   # Opt-in: `MCP_AUTH_TOKEN=<secret> docker compose --profile mcp up`. It refuses to start without a token.
+  # (`:?` is not used here because compose would then require the token even when the profile is inactive.)
   mcp:
-    profiles: ["mcp"]
+    <<: *node-service
+    profiles: ['mcp']
     build:
       context: .
       dockerfile: apps/mcp/Dockerfile
-    restart: unless-stopped
     environment:
       PLATFORM_API_URL: http://api:4000/api
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: 4100
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      # How the MCP server authenticates to the API (CONTRACTS §13): a service account (recruiter, or admin for the
+      # gate 2 tool) or a pre-issued JWT.
+      PLATFORM_API_EMAIL: ${PLATFORM_API_EMAIL:-}
+      PLATFORM_API_PASSWORD: ${PLATFORM_API_PASSWORD:-}
+      PLATFORM_API_TOKEN: ${PLATFORM_API_TOKEN:-}
     ports:
-      - "4100:4100"
+      - '${PUBLISH_HOST:-127.0.0.1}:4100:4100'
     depends_on:
       api:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
 
 volumes:
   pgdata:

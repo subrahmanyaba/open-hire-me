@@ -26,15 +26,13 @@ import type {
   SourcingBatch,
   TraceFilter,
 } from './types';
+import { clearSession, getSession, getToken, type AuthUser, type Role } from './auth';
 
 /** NEXT_PUBLIC_API_URL may be the API origin (http://localhost:4000) or include the /api prefix - both work. */
 export const API_URL = (() => {
   const base = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api').replace(/\/+$/, '');
   return base.endsWith('/api') ? base : `${base}/api`;
 })();
-
-/** Identity used for HITL actions (approve / reject / sign-off). No auth in the demo. */
-export const RECRUITER = 'demo.recruiter@agency.test';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -69,19 +67,37 @@ function buildUrl(path: string, query?: Query): string {
   return s ? `${url}?${s}` : url;
 }
 
-async function request<T>(
-  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
-  path: string,
-  opts: { body?: unknown; query?: Query } = {},
-): Promise<T> {
+interface RequestOptions {
+  body?: unknown;
+  query?: Query;
+  /**
+   * Public endpoints (login, health, candidate token links) are called without the staff JWT, and a 401 from them
+   * does not end the staff session.
+   */
+  public?: boolean;
+}
+
+async function request<T>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: RequestOptions = {}): Promise<T> {
   const hasBody = method !== 'GET';
+  const headers: Record<string, string> = hasBody ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' };
+  if (!opts.public) {
+    const token = getToken();
+    if (!token) {
+      // Signed out or expired: don't send an unauthenticated request; the route guard redirects to /login.
+      if (getSession()) clearSession('expired');
+      throw new ApiError(401, 'UNAUTHENTICATED', 'Your session has ended. Please sign in again.');
+    }
+    headers.authorization = `Bearer ${token}`;
+  }
   let res: Response;
   try {
     res = await fetch(buildUrl(path, opts.query), {
       method,
-      headers: hasBody ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
+      headers,
       body: hasBody ? JSON.stringify(opts.body ?? {}) : undefined,
       cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'strict-origin-when-cross-origin',
     });
   } catch {
     throw new ApiError(0, 'NETWORK_ERROR', `Cannot reach the API at ${API_URL}. Is it running?`);
@@ -98,6 +114,7 @@ async function request<T>(
   }
 
   if (!res.ok) {
+    if (res.status === 401 && !opts.public) clearSession('unauthorized');
     const parsed = ErrorEnvelope.safeParse(data);
     if (parsed.success) {
       const e = parsed.data.error;
@@ -110,6 +127,7 @@ async function request<T>(
 
 function warnShape(kind: string, data: unknown) {
   if (process.env.NODE_ENV !== 'production') {
+    // eslint-disable-next-line no-console -- development-only diagnostic for API contract drift
     console.warn(`[api] unexpected ${kind} response shape`, data);
   }
 }
@@ -129,10 +147,52 @@ function entity<T>(data: unknown): T {
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query });
 const post = <T>(path: string, body?: unknown) => request<T>('POST', path, { body: body ?? {} });
+/** Candidate-facing token routes: the token in the URL is the credential, no staff JWT. */
+const pub = {
+  get: <T>(path: string) => request<T>('GET', path, { public: true }),
+  post: <T>(path: string, body?: unknown) => request<T>('POST', path, { body: body ?? {}, public: true }),
+};
 const enc = encodeURIComponent;
 
+export interface LoginResponse {
+  accessToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number | string;
+  user: AuthUser;
+}
+
+export interface ManagedUser extends AuthUser {
+  active: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateUserInput {
+  email: string;
+  name: string;
+  password: string;
+  role: Role;
+  clientName?: string;
+}
+
 export const api = {
-  health: () => get<Health>('/health'),
+  auth: {
+    login: (email: string, password: string) => pub.post<LoginResponse>('/auth/login', { email, password }),
+    me: async () => (await get<{ user: AuthUser }>('/auth/me')).user,
+  },
+
+  users: {
+    list: async () => items<ManagedUser>(await get('/users')),
+    create: async (input: CreateUserInput) => entity<ManagedUser>(await post('/users', input)),
+    update: async (id: string, patch: Partial<Pick<ManagedUser, 'role' | 'active'>>) =>
+      entity<ManagedUser>(await request('PATCH', `/users/${enc(id)}`, { body: patch })),
+  },
+
+  health: () => pub.get<Health>('/health'),
+
+  /** Admin: GDPR-style erasure of a candidate's PII (scores and audit kept). Idempotent (`alreadyErased: true`). */
+  eraseCandidate: (candidateId: string) => request<{ alreadyErased?: boolean } & Record<string, unknown>>('DELETE', `/candidates/${enc(candidateId)}`),
   pipelineSummary: () => get<PipelineSummary>('/pipeline/summary'),
 
   jobs: {
@@ -140,11 +200,11 @@ export const api = {
     get: async (id: string) => entity<Job>(await get(`/jobs/${enc(id)}`)),
     create: async (input: CreateJobInput) => entity<Job>(await post('/jobs', input)),
     setStatus: async (id: string, status: JobState) =>
-      entity<Job>(await request('PATCH', `/jobs/${enc(id)}/status`, { body: { status, actor: RECRUITER } })),
+      entity<Job>(await request('PATCH', `/jobs/${enc(id)}/status`, { body: { status } })),
   },
 
   sourcing: {
-    run: (jobIds?: string[]) => post<SourcingBatch>('/sourcing/batches/run', jobIds?.length ? { jobIds, requestedBy: RECRUITER } : { requestedBy: RECRUITER }),
+    run: (jobIds?: string[]) => post<SourcingBatch>('/sourcing/batches/run', jobIds?.length ? { jobIds } : {}),
     batches: async () => items<SourcingBatch>(await get('/sourcing/batches')),
     batch: async (id: string) => entity<SourcingBatch>(await get(`/sourcing/batches/${enc(id)}`)),
     candidates: async (batchId?: string) => items<SourcedCandidate>(await get('/sourcing/candidates', { batchId })),
@@ -154,8 +214,8 @@ export const api = {
     list: async (filter: { jobId?: string; state?: MatchState } = {}) => items<JobMatch>(await get('/matches', filter)),
     get: async (id: string) => entity<JobMatch>(await get(`/matches/${enc(id)}`)),
     approve: (id: string, note?: string) =>
-      post<JobMatch>(`/matches/${enc(id)}/approve`, { recruiter: RECRUITER, ...(note ? { note } : {}) }),
-    reject: (id: string, reason: string) => post<JobMatch>(`/matches/${enc(id)}/reject`, { recruiter: RECRUITER, reason }),
+      post<JobMatch>(`/matches/${enc(id)}/approve`, note ? { note } : {}),
+    reject: (id: string, reason: string) => post<JobMatch>(`/matches/${enc(id)}/reject`, { reason }),
   },
 
   outreach: {
@@ -166,28 +226,30 @@ export const api = {
   },
 
   schedule: {
-    get: (token: string) => get<ScheduleInfo>(`/schedule/${enc(token)}`),
-    book: (token: string, slotId: string) => post<ScheduleBooking>(`/schedule/${enc(token)}`, { slotId }),
+    get: (token: string) => pub.get<ScheduleInfo>(`/schedule/${enc(token)}`),
+    book: (token: string, slotId: string) => pub.post<ScheduleBooking>(`/schedule/${enc(token)}`, { slotId }),
   },
 
   interview: {
-    get: (token: string) => get<InterviewView>(`/interview/${enc(token)}`),
-    start: (token: string) => post<InterviewTurnResult>(`/interview/${enc(token)}/start`),
-    send: (token: string, content: string) => post<InterviewTurnResult>(`/interview/${enc(token)}/messages`, { content }),
+    get: (token: string) => pub.get<InterviewView>(`/interview/${enc(token)}`),
+    start: (token: string) => pub.post<InterviewTurnResult>(`/interview/${enc(token)}/start`),
+    send: (token: string, content: string) => pub.post<InterviewTurnResult>(`/interview/${enc(token)}/messages`, { content }),
     score: (sessionId: string) => get<InterviewScore>(`/interview/sessions/${enc(sessionId)}/score`),
+    /** Staff: kills the candidate's interview link (it answers 410 LINK_REVOKED afterwards). Idempotent. */
+    revokeLink: (sessionId: string) => post<Record<string, unknown>>(`/interviews/${enc(sessionId)}/revoke-link`, {}),
   },
 
   reports: {
     list: async () => items<ClientReport>(await get('/reports')),
     /** id may be a reportId or a matchId. */
     get: async (id: string) => entity<ClientReportDetail>(await get(`/reports/${enc(id)}`)),
-    signoff: (matchId: string) => post<unknown>(`/reports/${enc(matchId)}/signoff`, { recruiter: RECRUITER }),
-    decision: (id: string, decision: HiringDecision) => post<unknown>(`/reports/${enc(id)}/decision`, { decision, decidedBy: 'client' }),
+    signoff: (matchId: string) => post<unknown>(`/reports/${enc(matchId)}/signoff`, {}),
+    decision: (id: string, decision: HiringDecision) => post<unknown>(`/reports/${enc(id)}/decision`, { decision }),
   },
 
   settings: {
     hitl: () => get<HitlSettings>('/settings/hitl'),
-    setHitl: (gate2Enabled: boolean) => request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled, updatedBy: RECRUITER } }),
+    setHitl: (gate2Enabled: boolean) => request<HitlSettings>('PUT', '/settings/hitl', { body: { gate2Enabled } }),
   },
 
   agentRuns: async (filter: TraceFilter & { limit?: number } = {}) => {
@@ -199,7 +261,11 @@ export const api = {
 };
 
 export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) return err.message || err.code;
+  if (err instanceof ApiError) {
+    if (err.status === 403) return 'You do not have permission to do this. Ask an admin if you need access.';
+    if (err.status === 429) return 'Too many requests - please slow down and try again in a minute.';
+    return err.message || err.code;
+  }
   if (err instanceof Error) return err.message;
   return 'Something went wrong';
 }

@@ -1,7 +1,6 @@
 'use client';
 
 import * as React from 'react';
-import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { Bot, CheckCircle2, Link2Off, Play, Send, ShieldCheck, TimerOff, UserRound } from 'lucide-react';
 import { toast } from 'sonner';
@@ -11,7 +10,7 @@ import { Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { ErrorState, LoadingState } from '@/components/states';
-import { api, errorMessage, isApiStatus } from '@/lib/api';
+import { api, ApiError, errorMessage, isApiStatus } from '@/lib/api';
 import { useInterview } from '@/lib/queries';
 import type { InterviewMessage, InterviewView } from '@/lib/types';
 import { cn, fmtTime } from '@/lib/utils';
@@ -47,24 +46,7 @@ export default function InterviewPage() {
     );
   }
   if (query.error && !query.data) {
-    const notFound = isApiStatus(query.error, 404);
-    const gone = isApiStatus(query.error, 410);
-    if (notFound || gone) {
-      return (
-        <Centered>
-          <Card className="text-center">
-            <CardContent className="flex flex-col items-center gap-3 p-8">
-              {gone ? <TimerOff className="h-10 w-10 text-amber-500" /> : <Link2Off className="h-10 w-10 text-red-500" />}
-              <h1 className="text-xl font-semibold">{gone ? 'This interview link is no longer active' : 'Interview not found'}</h1>
-              <p className="text-sm text-muted-foreground">{gone ? 'The interview has closed. Contact your recruiter if you think this is a mistake.' : 'Please use the link from your confirmation email.'}</p>
-              <Button variant="outline" asChild>
-                <Link href="/candidate/inbox">Back to inbox</Link>
-              </Button>
-            </CardContent>
-          </Card>
-        </Centered>
-      );
-    }
+    if (isApiStatus(query.error, 404, 410)) return <DeadLink error={query.error} />;
     return (
       <Centered>
         <ErrorState error={query.error} onRetry={() => void query.refetch()} />
@@ -73,6 +55,36 @@ export default function InterviewPage() {
   }
   if (!query.data) return null;
   return <InterviewRoom token={token} initial={query.data} refetch={query.refetch} />;
+}
+
+/** Candidate-friendly copy for a dead link: 404 unknown, 410 LINK_EXPIRED / LINK_REVOKED / closed interview. */
+function deadLinkCopy(error: unknown): { gone: boolean; title: string; description: string } {
+  const code = error instanceof ApiError ? error.code : '';
+  if (code === 'LINK_EXPIRED') {
+    return { gone: true, title: 'This interview link has expired', description: 'Interview links are valid for a limited time. Reply to your recruiter’s email to get a new one.' };
+  }
+  if (code === 'LINK_REVOKED') {
+    return { gone: true, title: 'This interview link is no longer valid', description: 'The recruiter has withdrawn this link. Reply to their email if you think this is a mistake.' };
+  }
+  if (isApiStatus(error, 410)) {
+    return { gone: true, title: 'This interview link is no longer active', description: 'The interview has closed. Contact your recruiter if you think this is a mistake.' };
+  }
+  return { gone: false, title: 'Interview not found', description: 'Please use the link from your confirmation email.' };
+}
+
+function DeadLink({ error }: { error: unknown }) {
+  const { gone, title, description } = deadLinkCopy(error);
+  return (
+    <Centered>
+      <Card className="text-center">
+        <CardContent className="flex flex-col items-center gap-3 p-8" role="alert">
+          {gone ? <TimerOff className="h-10 w-10 text-amber-500" aria-hidden /> : <Link2Off className="h-10 w-10 text-red-500" aria-hidden />}
+          <h1 className="text-xl font-semibold">{title}</h1>
+          <p className="text-sm text-muted-foreground">{description}</p>
+        </CardContent>
+      </Card>
+    </Centered>
+  );
 }
 
 function InterviewRoom({ token, initial, refetch }: { token: string; initial: InterviewView; refetch: () => Promise<{ data?: InterviewView }> }) {
@@ -84,6 +96,8 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
   const [typing, setTyping] = React.useState(false);
   const [starting, setStarting] = React.useState(false);
   const [draft, setDraft] = React.useState('');
+  // Set when the link dies mid-session (expired / revoked by the recruiter): the room is replaced by a notice.
+  const [dead, setDead] = React.useState<unknown>(null);
   const endRef = React.useRef<HTMLDivElement>(null);
   const inputRef = React.useRef<HTMLTextAreaElement>(null);
 
@@ -114,7 +128,8 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
       setStatus((s) => (s === 'NOT_STARTED' ? 'IN_PROGRESS' : s));
       setTimeout(() => inputRef.current?.focus(), 50);
     } catch (err) {
-      toast.error('Could not start the interview', { description: errorMessage(err) });
+      if (isApiStatus(err, 410)) setDead(err);
+      else toast.error('Could not start the interview', { description: candidateError(err) });
     } finally {
       setStarting(false);
       setTyping(false);
@@ -139,7 +154,8 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
     } catch (err) {
       setDraft(content);
       setMessages((m) => m.filter((x) => !(x.role === 'CANDIDATE' && x.content === content && x.id.startsWith('local-'))));
-      toast.error('Message not sent', { description: errorMessage(err) });
+      if (isApiStatus(err, 410)) setDead(err);
+      else toast.error('Message not sent', { description: candidateError(err) });
     } finally {
       setTyping(false);
       setTimeout(() => inputRef.current?.focus(), 50);
@@ -147,6 +163,7 @@ function InterviewRoom({ token, initial, refetch }: { token: string; initial: In
   };
 
   const shownTurn = Math.min(turn, maxTurns);
+  if (dead) return <DeadLink error={dead} />;
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col p-0 sm:p-4">
@@ -276,4 +293,9 @@ function TypingIndicator() {
       </div>
     </div>
   );
+}
+
+function candidateError(err: unknown): string {
+  if (isApiStatus(err, 429)) return 'You are sending messages too quickly. Please wait a moment, then try again.';
+  return errorMessage(err);
 }

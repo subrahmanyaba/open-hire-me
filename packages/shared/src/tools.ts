@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- any is the deliberate existential type for heterogeneous tool registries/definitions (unknown would break parameter variance). */
 import type { ZodType, ZodTypeDef } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { ValidationError } from './errors';

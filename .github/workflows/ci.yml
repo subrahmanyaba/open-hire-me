@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  NEXT_TELEMETRY_DISABLED: '1'
+  NPM_CONFIG_FUND: 'false'
+
+jobs:
+  # Infra-free checks: memory repositories, memory queues, mock LLM.
+  verify:
+    name: typecheck / lint / test / build / smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      # Boots its own memory-mode API (tsx) on :4199 and walks the happy path over real HTTP.
+      - run: npm run smoke
+
+  audit:
+    name: npm audit (production deps, critical)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm audit --omit=dev --audit-level=critical
+
+  # Real Postgres (+pgvector) and Redis: versioned migrations, drift check, seed, then the bundled API (node dist,
+  # prisma + bullmq drivers, NODE_ENV=production) and the smoke test against it.
+  # NOT VERIFIED LOCALLY (no Docker / Postgres on the development machine) - first run happens in CI.
+  integration:
+    name: integration (postgres + redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: platform
+          # Throwaway credential for an ephemeral CI database (not a secret).
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: platform
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U platform -d platform"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        # Service containers cannot take a command, so this CI-only Redis has no password.
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      NODE_ENV: production
+      DATA_DRIVER: prisma
+      QUEUE_DRIVER: bullmq
+      DATABASE_URL: postgresql://platform:ci-only-password@localhost:5432/platform?schema=public
+      REDIS_URL: redis://localhost:6379
+      # CI-only signing key for an ephemeral API (>= 32 chars). Real deployments inject JWT_SECRET from a secret store.
+      JWT_SECRET: ci-only-jwt-secret-not-used-anywhere-else-0123456789
+      MOCK_LLM_MODE: 'true'
+      RUN_WORKERS: 'true'
+      API_HOST: 127.0.0.1
+      API_PORT: '4000'
+      LOG_LEVEL: warn
+      # The smoke test makes many requests from one IP.
+      RATE_LIMIT_MAX: '100000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w @platform/api
+      - name: Apply migrations
+        run: npm run db:migrate:deploy
+      - name: Check migrations match schema.prisma (fails on drift)
+        run: npm run db:migrate:check -w @platform/api
+      - name: Seed demo data (idempotent)
+        working-directory: apps/api
+        run: node --enable-source-maps dist/seed.js
+      - name: Start bundled API (node dist/main.js)
+        working-directory: apps/api
+        run: |
+          nohup node --enable-source-maps dist/main.js > "$RUNNER_TEMP/api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/api.pid"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:4000/api/ready > /dev/null; then echo "API ready"; exit 0; fi
+            sleep 2
+          done
+          echo "API did not become ready"; cat "$RUNNER_TEMP/api.log"; exit 1
+      - name: /health and /ready
+        run: |
+          curl -fsS http://127.0.0.1:4000/api/health
+          curl -fsS http://127.0.0.1:4000/api/ready
+      - name: Smoke test against the running API
+        env:
+          SMOKE_API_URL: http://127.0.0.1:4000/api
+        run: npm run smoke
+      - name: API log
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/api.pid" ] && kill "$(cat "$RUNNER_TEMP/api.pid")" || true
+          [ -f "$RUNNER_TEMP/api.log" ] && tail -n 300 "$RUNNER_TEMP/api.log" || true
+
+  # Build (never push) every image to prove the Dockerfiles work.
+  docker:
+    name: docker build (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [api, web, mcp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/${{ matrix.image }}/Dockerfile
+          push: false
+          tags: agentic-talent-platform-${{ matrix.image }}:ci
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}

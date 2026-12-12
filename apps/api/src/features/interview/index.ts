@@ -2,6 +2,7 @@ import { byMode, type FeatureContext, type FeatureModule } from '../../core/cont
 import { LiveInterviewAgent } from './agent/live-interview-agent';
 import { registerInterviewMockHandlers } from './agent/mock-handlers';
 import { InterviewService } from './api/interview-service';
+import { registerInterviewLinkRoutes } from './api/link-routes';
 import { registerInterviewRoutes } from './api/routes';
 import { InMemoryInterviewRepository, PrismaInterviewRepository, type InterviewRepository } from './repository/interview-repository';
 import { registerInterviewWorkers } from './workers/interview-workers';
@@ -37,6 +38,7 @@ export function createInterviewFeature(): FeatureModule {
     name: 'interview',
     async registerRoutes(app, ctx) {
       await registerInterviewRoutes(app, serviceFor(ctx));
+      await registerInterviewLinkRoutes(app, serviceFor(ctx));
     },
     async registerWorkers(ctx) {
       await registerInterviewWorkers(ctx, serviceFor(ctx));

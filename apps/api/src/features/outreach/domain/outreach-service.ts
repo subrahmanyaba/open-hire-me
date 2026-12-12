@@ -3,13 +3,15 @@
  * Every send is idempotent twice over: deterministic queue jobIds AND unique message idempotency keys,
  * plus compare-and-set state transitions.
  */
-import { ConflictError, createToken, GoneError, NotFoundError } from '@platform/shared';
+import { AppError, ConflictError, createToken, NotFoundError } from '@platform/shared';
 import {
   EVENTS,
+  hashToken,
   IDEMPOTENCY,
   MatchState,
   outboxMessage,
   QUEUES,
+  tokenHashEquals,
   transitionMatch,
   type FeatureContext,
   type InterviewSlot,
@@ -52,6 +54,35 @@ export interface SlotView {
   label: string;
 }
 
+/** Token at the end of a delivered link (`.../schedule/<token>` or `.../interview/<token>`). */
+function tokenFromUrl(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  const token = url.split('/').at(-1);
+  return token ? decodeURIComponent(token) : null;
+}
+
+/**
+ * Candidate links are delivered once, in the outbound email (message body + metadata). Token columns hold only
+ * SHA-256 hashes, so views recover the link from the delivered message and return it only while its hash is
+ * still the live one (an erased / revoked / replaced link is never shown).
+ */
+function deliveredLink(
+  messages: OutreachMessage[],
+  kind: string,
+  key: 'scheduleUrl' | 'interviewUrl',
+  liveHash: string | null,
+): { url: string; token: string } | null {
+  if (!liveHash) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind !== kind || !m.metadata || typeof m.metadata !== 'object' || Array.isArray(m.metadata)) continue;
+    const url = (m.metadata as Record<string, unknown>)[key];
+    const token = tokenFromUrl(url);
+    if (token && tokenHashEquals(hashToken(token), liveHash)) return { url: url as string, token };
+  }
+  return null;
+}
+
 export class OutreachService {
   readonly agent: ReachoutAgent;
 
@@ -70,7 +101,8 @@ export class OutreachService {
     const match = await this.repo.getMatch(matchId);
     if (!match) return null;
     const [job, candidate] = await Promise.all([this.repo.getJob(match.jobId), this.repo.getCandidate(match.candidateId)]);
-    if (!job || !candidate) return null;
+    // An erased candidate (privacy tombstone) is never contacted again.
+    if (!job || !candidate || candidate.erasedAt) return null;
     return { job: toJobDTO(job), candidate: toCandidateDTO(candidate) };
   }
 
@@ -373,19 +405,24 @@ export class OutreachService {
     if (!loaded) return { status: 'skipped' };
     const { job, candidate } = loaded;
 
-    const now = this.ctx.clock();
-    let token = thread.scheduleToken;
-    let expiresAt = thread.scheduleTokenExpiresAt;
-    if (!token || !expiresAt || expiresAt.getTime() <= now.getTime()) {
-      token = createToken(24);
-      expiresAt = new Date(now.getTime() + this.ctx.config.scheduleLinkTtlHours * 3_600_000);
+    // The link email is sent once per match (idempotency key). On a retry the delivered link stays valid: never
+    // rotate the token under an email that was already sent (only its hash is stored, so it cannot be re-sent).
+    const sent = (await this.repo.listMessages(threadId)).find((m) => m.idempotencyKey === MESSAGE_KEYS.slotLink(matchId));
+    if (sent) {
+      const link = deliveredLink([sent], MessageKind.SLOT_LINK, 'scheduleUrl', thread.scheduleTokenHash);
+      return { status: 'skipped', url: link?.url };
     }
+
+    const now = this.ctx.clock();
+    // Fresh token; only its SHA-256 hash is persisted. The raw token goes into the email below and nowhere else.
+    const token = createToken(24);
+    const expiresAt = new Date(now.getTime() + this.ctx.config.scheduleLinkTtlHours * 3_600_000);
     const slots = await this.ensureFreeSlots(job.id);
     const url = scheduleUrl(this.ctx.config.webBaseUrl, token);
     const preview = slots.slice(0, 3).map((s) => `  - ${formatSlot(s.startsAt)}`);
 
-    // Persist the token before the message so the link in the email always resolves.
-    await this.repo.updateThread(threadId, { scheduleToken: token, scheduleTokenExpiresAt: expiresAt, status: ThreadStatus.AWAITING_SLOT });
+    // Persist the hash before the message so the link in the email always resolves.
+    await this.repo.updateThread(threadId, { scheduleTokenHash: hashToken(token), scheduleTokenExpiresAt: expiresAt, status: ThreadStatus.AWAITING_SLOT });
     const { message, created } = await this.repo.addMessage({
       threadId,
       direction: 'OUTBOUND',
@@ -428,10 +465,10 @@ export class OutreachService {
   // -------------------------------------------------------------------------
 
   private async resolveToken(token: string): Promise<OutreachThread> {
-    const thread = await this.repo.findThreadByScheduleToken(token);
+    const thread = await this.repo.findThreadByScheduleTokenHash(hashToken(token));
     if (!thread) throw new NotFoundError('Schedule link');
     if (!thread.scheduleTokenExpiresAt || thread.scheduleTokenExpiresAt.getTime() <= this.ctx.clock().getTime()) {
-      throw new GoneError('This scheduling link has expired');
+      throw new AppError('LINK_EXPIRED', 'This scheduling link has expired', 410);
     }
     return thread;
   }
@@ -446,6 +483,10 @@ export class OutreachService {
     if (!match || !job) throw new NotFoundError('Schedule link');
     const booked = await this.repo.findSlotByMatch(match.id);
     const slots = booked ? [] : await this.repo.listFreeSlots(job.id, this.ctx.clock());
+    // The schedule-token holder is the candidate: show them the interview link from their own confirmation email.
+    const interviewLink = booked
+      ? deliveredLink(await this.repo.listMessages(thread.id), MessageKind.BOOKING_CONFIRMATION, 'interviewUrl', booked.interviewTokenHash)
+      : null;
     return {
       token,
       threadId: thread.id,
@@ -456,7 +497,7 @@ export class OutreachService {
       expiresAt: thread.scheduleTokenExpiresAt!.toISOString(),
       slots: slots.map((s) => this.slotView(s)),
       booked: booked
-        ? { ...this.slotView(booked), interviewToken: booked.interviewToken, interviewUrl: interviewUrl(this.ctx.config.webBaseUrl, booked.interviewToken!) }
+        ? { ...this.slotView(booked), interviewToken: interviewLink?.token ?? null, interviewUrl: interviewLink?.url ?? null }
         : null,
     };
   }
@@ -476,8 +517,9 @@ export class OutreachService {
     const now = this.ctx.clock();
     if (slot.startsAt.getTime() <= now.getTime()) throw new ConflictError('That slot is in the past - please pick another');
 
+    // Raw token: returned once in this response + the confirmation email; only its hash is stored.
     const interviewToken = createToken(24);
-    const booked = await this.repo.bookSlot(slotId, match.id, interviewToken, now);
+    const booked = await this.repo.bookSlot(slotId, match.id, hashToken(interviewToken), now);
     if (!booked) throw new ConflictError('That slot was just booked by someone else - please pick another');
     // State change + audit + INTERVIEW_SLOT_SELECTED outbox row commit together.
     const moved = await transitionMatch(this.ctx, {
@@ -492,7 +534,7 @@ export class OutreachService {
         after: { state: MatchState.SLOT_SELECTED, slotId: booked.id, startsAt: booked.startsAt.toISOString() },
         metadata: { threadId: thread.id },
       },
-      events: [outboxMessage(EVENTS.INTERVIEW_SLOT_SELECTED, { matchId: match.id, slotId: booked.id, interviewToken }, match.id)],
+      events: [outboxMessage(EVENTS.INTERVIEW_SLOT_SELECTED, { matchId: match.id, slotId: booked.id }, match.id)],
     });
     if (!moved.ok) {
       await this.repo.releaseSlot(slotId, match.id);
@@ -574,7 +616,7 @@ export class OutreachService {
           lastMessageAt: t.lastMessageAt.toISOString(),
           unread: unreadCount > 0,
           unreadCount,
-          scheduleUrl: t.scheduleToken ? scheduleUrl(this.ctx.config.webBaseUrl, t.scheduleToken) : null,
+          scheduleUrl: deliveredLink(messages, MessageKind.SLOT_LINK, 'scheduleUrl', t.scheduleTokenHash)?.url ?? null,
         };
       }),
     );
@@ -590,15 +632,20 @@ export class OutreachService {
       this.repo.findSlotByMatch(t.matchId),
     ]);
     const now = this.ctx.clock();
+    const { scheduleTokenHash, ...row } = t; // hashes never leave the API
+    const scheduleLink = deliveredLink(messages, MessageKind.SLOT_LINK, 'scheduleUrl', scheduleTokenHash);
+    const interviewLink = slot ? deliveredLink(messages, MessageKind.BOOKING_CONFIRMATION, 'interviewUrl', slot.interviewTokenHash) : null;
     return {
-      ...t,
+      ...row,
       jobTitle: job?.title ?? null,
       client: job?.client ?? null,
       state: match?.state ?? null,
-      scheduleUrl: t.scheduleToken ? scheduleUrl(this.ctx.config.webBaseUrl, t.scheduleToken) : null,
+      // The link as delivered in the candidate's email (this inbox doubles as the simulated candidate mailbox).
+      scheduleToken: scheduleLink?.token ?? null,
+      scheduleUrl: scheduleLink?.url ?? null,
       scheduleLinkExpired: t.scheduleTokenExpiresAt ? t.scheduleTokenExpiresAt.getTime() <= now.getTime() : null,
       bookedSlot: slot
-        ? { ...this.slotView(slot), interviewUrl: slot.interviewToken ? interviewUrl(this.ctx.config.webBaseUrl, slot.interviewToken) : null }
+        ? { ...this.slotView(slot), interviewUrl: interviewLink?.url ?? null }
         : null,
       unreadCount: this.unreadCount(messages),
       messages,

@@ -121,6 +121,7 @@ export default function SchedulePage() {
                 </Button>
               )}
               {interviewHref && <p className="break-all font-mono text-xs">{interviewHref}</p>}
+              {!interviewHref && <p>Use the interview link in your confirmation e-mail to join at the booked time.</p>}
             </div>
           }
         />
@@ -224,6 +225,11 @@ export default function SchedulePage() {
           {isApiStatus(book.error, 409) && (
             <p className="text-sm text-destructive" role="alert">
               {book.error instanceof Error && book.error.message ? book.error.message : 'That slot was just taken — please pick another.'}
+            </p>
+          )}
+          {isApiStatus(book.error, 429) && (
+            <p className="text-sm text-destructive" role="alert">
+              Too many attempts — please slow down and try again in a minute.
             </p>
           )}
           {isApiStatus(book.error, 410) && (

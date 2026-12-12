@@ -6,7 +6,8 @@
   "description": "MCP server exposing the hiring platform's public REST API to MCP clients (Claude Desktop / Claude Code).",
   "scripts": {
     "dev": "tsx watch src/main.ts",
-    "start": "tsx src/main.ts",
+    "build": "tsup",
+    "start": "node --enable-source-maps dist/main.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json"

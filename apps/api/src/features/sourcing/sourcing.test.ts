@@ -1,4 +1,4 @@
-import { MemoryQueue } from '@platform/shared';
+import { type MemoryQueue } from '@platform/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildTestApp, type TestApp } from '../../../test/helpers';
 import type { TestContextOverrides } from '../../core/container';
@@ -86,10 +86,11 @@ describe('talent pool fixture', () => {
 describe('sourcing: manual batch', () => {
   it('POST /sourcing/batches/run returns the batch, which is COMPLETED after settle', async () => {
     const { app, ctx, completed } = await setup([BACKEND, ML, FRONTEND]);
-    const res = await runManual(app, { requestedBy: 'rita@agency.test' });
+    const res = await runManual(app, { requestedBy: 'spoofed@evil.test' });
     expect(res.statusCode).toBe(201);
     const batch = res.json();
-    expect(batch).toMatchObject({ trigger: 'MANUAL', status: 'PENDING', requestedBy: 'rita@agency.test' });
+    // requestedBy comes from the JWT (default test recruiter); the body field is ignored.
+    expect(batch).toMatchObject({ trigger: 'MANUAL', status: 'PENDING', requestedBy: 'recruiter@demo.test' });
     expect(batch.jobIds).toEqual(['job-backend', 'job-ml', 'job-frontend']);
 
     await ctx.settle();

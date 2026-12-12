@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { EVENTS } from '../src/core/contracts';
 import { DEMO_RECRUITER, weakAnswerScript } from '../src/core/seed/demo-data';
-import { agentRunsFor, api, driveToSlotSelected, get, matchState, onboardDemoJobs, pendingMatches, post, runInterview, strongScriptFor, type Json } from './flows';
+import { agentRunsFor, driveToSlotSelected, get, matchState, onboardDemoJobs, pendingMatches, post, runInterview, strongScriptFor, type Json } from './flows';
 import { buildTestApp, type TestApp } from './helpers';
 
 let t: TestApp;
@@ -106,14 +106,16 @@ describe('ClientFeedbackAgent: client brief + HITL gate 2', () => {
     expect(await matchState(t, match.id)).toBe('CLIENT_NOTIFIED');
     await post(t, `/reports/${match.id}/signoff`, { recruiter: DEMO_RECRUITER }, 409);
 
-    const decided = await post(t, `/reports/${listed!.id}/decision`, { decision: 'HIRED', decidedBy: 'client@acme.test' }, 200);
+    const decided = await post(t, `/reports/${listed!.id}/decision`, { decision: 'HIRED' }, 200);
     expect(decided.decision).toBe('HIRED');
     expect(await matchState(t, match.id)).toBe('HIRED');
     expect((await reportFor(match.id))!.matchState).toBe('HIRED');
   });
 
   it('gate 2 OFF: the brief is delivered automatically (CLIENT_NOTIFIED) and the client can reject', async () => {
-    const settings = await api(t, 'PUT', '/settings/hitl', { gate2Enabled: false }, 200);
+    const put = await t.app.inject({ method: 'PUT', url: '/api/settings/hitl', headers: await t.authHeader('admin'), payload: { gate2Enabled: false } });
+    expect(put.statusCode, put.body).toBe(200);
+    const settings = put.json();
     expect(settings.gate2Enabled).toBe(false);
 
     const match = pending[1]!;

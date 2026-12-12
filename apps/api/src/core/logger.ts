@@ -21,6 +21,37 @@ export interface CoreLogger {
   child(bindings: Record<string, unknown>): CoreLogger;
 }
 
+/**
+ * pino `redact` paths (section 13.3): credentials and tokens never reach the logs, nor do emails inside
+ * request bodies. Used by Fastify's pino logger (buildServer) and mirrored by key in createJsonLogger.
+ */
+export const LOG_REDACT_PATHS = [
+  'req.headers.authorization',
+  'req.headers.cookie',
+  'req.headers["x-api-key"]',
+  'headers.authorization',
+  'headers.cookie',
+  'res.headers["set-cookie"]',
+  'password',
+  'passwordHash',
+  'accessToken',
+  'token',
+  '*.password',
+  '*.passwordHash',
+  '*.accessToken',
+  '*.token',
+  '*.*.password',
+  '*.*.accessToken',
+  '*.*.token',
+  'body.email',
+  'req.body.email',
+  'request.body.email',
+];
+export const REDACT_CENSOR = '[REDACTED]';
+
+/** Keys censored anywhere in createJsonLogger output (the JSON-lines fallback has no path syntax). */
+const REDACT_KEYS = new Set(['authorization', 'cookie', 'password', 'passwordhash', 'accesstoken', 'token', 'set-cookie', 'x-api-key']);
+
 const LEVELS: Record<Exclude<LogLevel, 'silent'>, number> = { trace: 10, debug: 20, info: 30, warn: 40, error: 50, fatal: 60 };
 
 function serialize(value: unknown): unknown {
@@ -38,7 +69,7 @@ export function createJsonLogger(level: LogLevel = 'info', bindings: Record<stri
       const fields = typeof objOrMsg === 'string' ? { msg: objOrMsg } : { ...objOrMsg, ...(msg !== undefined ? { msg } : {}) };
       const line = JSON.stringify(
         { level: LEVELS[name], time: Date.now(), ...bindings, ...fields },
-        (_k, v: unknown) => serialize(v),
+        (k, v: unknown) => (k && REDACT_KEYS.has(k.toLowerCase()) && v != null ? REDACT_CENSOR : serialize(v)),
       );
       (LEVELS[name] >= LEVELS.warn ? process.stderr : process.stdout).write(`${line}\n`);
     };

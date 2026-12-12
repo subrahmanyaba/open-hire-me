@@ -7,9 +7,10 @@
  * corrupting turns. Agent calls run BEFORE anything is persisted for a turn, so an LLM failure leaves the
  * session untouched and the candidate can simply resend.
  */
-import { ConflictError, NotFoundError, StateMachine } from '@platform/shared';
+import { AppError, ConflictError, NotFoundError, StateMachine } from '@platform/shared';
 import {
   EVENTS,
+  hashToken,
   MATCH_TRANSITIONS,
   Outbox,
   outboxMessage,
@@ -17,6 +18,7 @@ import {
   type FeatureContext,
   type InterviewMessage,
   type InterviewSession,
+  type InterviewSlot,
   type MatchState,
 } from '../../../core/contracts';
 import type { LiveInterviewAgent } from '../agent/live-interview-agent';
@@ -118,13 +120,45 @@ export function buildHistory(messages: InterviewMessage[]): TurnRecord[] {
   return [...records.values()].sort((a, b) => a.turn - b.turn);
 }
 
+/**
+ * Candidate interview link lifetime: INTERVIEW_LINK_TTL_HOURS after booking, but never before 24h after the booked
+ * slot ends (a link must not die before the interview it was issued for).
+ */
+export function interviewLinkExpiry(slot: Pick<InterviewSlot, 'bookedAt' | 'createdAt' | 'startsAt' | 'durationMinutes'>, ttlHours: number): Date {
+  const fromBooking = (slot.bookedAt ?? slot.createdAt).getTime() + ttlHours * 3_600_000;
+  const afterSlot = slot.startsAt.getTime() + slot.durationMinutes * 60_000 + 24 * 3_600_000;
+  return new Date(Math.max(fromBooking, afterSlot));
+}
+
+export class LinkExpiredError extends AppError {
+  constructor() {
+    super('LINK_EXPIRED', 'This interview link has expired - please contact the recruiter for a new one', 410);
+  }
+}
+
+export class LinkRevokedError extends AppError {
+  constructor() {
+    super('LINK_REVOKED', 'This interview link has been revoked - please contact the recruiter', 410);
+  }
+}
+
+export interface RevokeLinkResult {
+  sessionId: string;
+  matchId: string;
+  status: InterviewSession['status'];
+  linkExpiresAt: string | null;
+  linkRevokedAt: string;
+  linkRevokedBy: string | null;
+  alreadyRevoked: boolean;
+}
+
 export class InterviewService {
   private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly repo: InterviewRepository,
     private readonly agent: LiveInterviewAgent,
-    private readonly ctx: Pick<FeatureContext, 'eventBus' | 'audit' | 'clock' | 'mode' | 'db' | 'memory'>,
+    private readonly ctx: Pick<FeatureContext, 'eventBus' | 'audit' | 'clock' | 'mode' | 'db' | 'memory' | 'config'>,
   ) {}
 
   private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -139,14 +173,44 @@ export class InterviewService {
     }
   }
 
-  /** Resolves InterviewSlot by token and lazily creates the InterviewSession. */
+  /** 410 LINK_REVOKED / LINK_EXPIRED for a dead candidate link (staff routes never call this). */
+  private assertLinkLive(session: InterviewSession): void {
+    if (session.linkRevokedAt) throw new LinkRevokedError();
+    if (session.linkExpiresAt && session.linkExpiresAt.getTime() <= this.ctx.clock().getTime()) throw new LinkExpiredError();
+  }
+
+  /**
+   * Resolves a raw candidate token (hashed before any lookup), enforces expiry / revocation and lazily creates
+   * the InterviewSession.
+   */
   async ensureSession(token: string): Promise<InterviewSession> {
-    const slot = await this.repo.findSlotByToken(token);
-    if (!slot || !slot.bookedMatchId) throw new NotFoundError('Interview', token);
-    const existing = (await this.repo.findSessionByToken(token)) ?? (await this.repo.findSessionByMatch(slot.bookedMatchId));
+    const tokenHash = hashToken(token);
+    const existing = await this.repo.findSessionByTokenHash(tokenHash);
+    if (existing) {
+      this.assertLinkLive(existing);
+      return existing;
+    }
+    const slot = await this.repo.findSlotByTokenHash(tokenHash);
+    if (!slot || !slot.bookedMatchId) throw new NotFoundError('Interview');
+    if (interviewLinkExpiry(slot, this.ctx.config.interviewLinkTtlHours).getTime() <= this.ctx.clock().getTime()) throw new LinkExpiredError();
+    const session = await this.ensureSessionForSlot(slot);
+    this.assertLinkLive(session);
+    return session;
+  }
+
+  /** Pre-warm (INTERVIEW_SLOT_SELECTED): creates the session for a booked slot; null when the slot is not bookable. */
+  async prewarm(slotId: string): Promise<InterviewSession | null> {
+    const slot = await this.repo.findSlotById(slotId);
+    if (!slot || !slot.bookedMatchId || !slot.interviewTokenHash) return null;
+    return this.ensureSessionForSlot(slot);
+  }
+
+  private async ensureSessionForSlot(slot: InterviewSlot): Promise<InterviewSession> {
+    if (!slot.bookedMatchId || !slot.interviewTokenHash) throw new NotFoundError('Interview');
+    const existing = await this.repo.findSessionByMatch(slot.bookedMatchId);
     if (existing) return existing;
     const match = await this.repo.findMatch(slot.bookedMatchId);
-    if (!match) throw new NotFoundError('Interview', token);
+    if (!match) throw new NotFoundError('Interview');
     // The turn budget (6-8) is fixed explicitly when the session is created - from the JD's must-haves and the
     // matcher's gaps - so the candidate sees the same "x / N" before and after the interview starts.
     const job = await this.repo.findJob(match.jobId);
@@ -154,7 +218,8 @@ export class InterviewService {
     const session = await this.repo.createSession({
       matchId: match.id,
       slotId: slot.id,
-      interviewToken: token,
+      interviewTokenHash: slot.interviewTokenHash,
+      linkExpiresAt: interviewLinkExpiry(slot, this.ctx.config.interviewLinkTtlHours),
       modality: 'CHAT',
       maxTurns,
     });
@@ -174,8 +239,9 @@ export class InterviewService {
     if (!match) throw new NotFoundError('JobMatch', session.matchId);
     const job = await this.repo.findJob(match.jobId);
     if (!job) throw new NotFoundError('Job', match.jobId);
-    const slot = await this.repo.findSlotByToken(token);
-    return { session, match, job, slot: slot! };
+    const slot = session.slotId ? await this.repo.findSlotById(session.slotId) : null;
+    if (!slot) throw new NotFoundError('InterviewSlot', session.slotId ?? undefined);
+    return { session, match, job, slot };
   }
 
   async getView(token: string): Promise<InterviewView> {
@@ -377,6 +443,35 @@ export class InterviewService {
       }
       return { sessionId: session.id, reply: rendered.text, done: true, turn, maxTurns: plan.maxTurns };
     });
+  }
+
+  /** Staff: kills the candidate link (410 LINK_REVOKED from now on). Idempotent; audited once. */
+  async revokeLink(sessionId: string, actor: string): Promise<RevokeLinkResult> {
+    const session = await this.repo.findSessionById(sessionId);
+    if (!session) throw new NotFoundError('InterviewSession', sessionId);
+    const alreadyRevoked = !!session.linkRevokedAt;
+    const updated = alreadyRevoked ? session : await this.repo.revokeLink(sessionId, this.ctx.clock(), actor);
+    if (!updated?.linkRevokedAt) throw new NotFoundError('InterviewSession', sessionId);
+    if (!alreadyRevoked) {
+      await this.ctx.audit.log({
+        actor,
+        action: 'INTERVIEW_LINK_REVOKED',
+        entityType: 'InterviewSession',
+        entityId: sessionId,
+        before: { linkRevokedAt: null },
+        after: { linkRevokedAt: updated.linkRevokedAt.toISOString() },
+        metadata: { matchId: session.matchId, status: session.status },
+      });
+    }
+    return {
+      sessionId,
+      matchId: updated.matchId,
+      status: updated.status,
+      linkExpiresAt: updated.linkExpiresAt?.toISOString() ?? null,
+      linkRevokedAt: updated.linkRevokedAt.toISOString(),
+      linkRevokedBy: updated.linkRevokedBy,
+      alreadyRevoked,
+    };
   }
 
   async getScore(sessionId: string) {

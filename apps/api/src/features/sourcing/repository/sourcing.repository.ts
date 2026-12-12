@@ -188,6 +188,7 @@ export class InMemorySourcingRepository implements SourcingRepository {
       rawProfile: json(input.rawProfile),
       provenance: json(input.provenance),
       embeddingJson: input.embedding ? json(input.embedding) : null,
+      erasedAt: null,
       lastSeenAt: now,
       createdAt: now,
       updatedAt: now,

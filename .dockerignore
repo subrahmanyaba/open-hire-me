@@ -1,5 +1,5 @@
-# Keep host artifacts out of the build context: host node_modules contain platform-specific
-# binaries (e.g. Windows Prisma engines / Next SWC) that would shadow the container's npm ci.
+# Keep host artifacts and secrets out of the build context. Host node_modules contain platform-specific binaries
+# (Windows Prisma engines / Next SWC) that would shadow the container's npm ci.
 **/node_modules
 **/.next
 **/dist
@@ -7,5 +7,16 @@
 **/*.tsbuildinfo
 **/*.log
 .env
+.env.*
+!.env.example
 **/.env
+**/.env.*
+**/*.pem
+**/*.key
 .git
+.github
+.vscode
+.idea
+.turbo
+docs
+plan.md

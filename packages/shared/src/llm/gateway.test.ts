@@ -331,7 +331,6 @@ describe('AnthropicProvider payload', () => {
     }));
     return { client: { messages: { create } } as never, create };
   }
-  const tools = [{ name: 'extract', description: 'd', inputSchema: { type: 'object' } }];
 
   it('marks system prompt and cacheable prefix with cache_control and reports cache usage', async () => {
     const { client, create } = fakeClient();

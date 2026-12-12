@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { InterviewSlot, Job, JobMatch } from '../../core/contracts';
+import { hashToken, type InterviewSlot, type Job, type JobMatch } from '../../core/contracts';
 import { buildTestApp, type TestApp } from '../../../test/helpers';
 import { createInterviewFeature } from './index';
 import { calibrateScore } from './domain/scoring';
@@ -67,7 +67,7 @@ function seed(t: TestApp, opts: { state?: JobMatch['state']; token?: string; mat
     startsAt: new Date(now.getTime() + 3600_000),
     durationMinutes: 30,
     bookedMatchId: matchId,
-    interviewToken: token,
+    interviewTokenHash: hashToken(token),
     bookedAt: now,
     createdAt: now,
   };

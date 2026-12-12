@@ -90,7 +90,10 @@ function seed(m: MemoryStore, opts: { matchState?: JobMatch['state']; caliber?: 
     id: 'sess_1',
     matchId: 'match_1',
     slotId: null,
-    interviewToken: 'tok_1',
+    interviewTokenHash: 'hash_tok_1',
+    linkExpiresAt: null,
+    linkRevokedAt: null,
+    linkRevokedBy: null,
     status: 'COMPLETED',
     modality: 'CHAT',
     currentTurn: 6,
@@ -271,10 +274,19 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
     const early = await a.app.inject({ method: 'POST', url: `/api/reports/${list.json().items[0].id}/decision`, payload: { decision: 'HIRED' } });
     expect(early.statusCode).toBe(409);
 
-    const bad = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: {} });
-    expect(bad.statusCode).toBe(400);
+    // Sign-off is staff-only: a client (even of this job) gets 403.
+    const clientHeaders = await a.authHeader('client', { clientName: 'Acme Fintech' });
+    const bad = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', headers: clientHeaders, payload: {} });
+    expect(bad.statusCode).toBe(403);
+    // ...and a client never sees a report before it is delivered.
+    expect((await a.app.inject({ method: 'GET', url: '/api/reports/match_1', headers: clientHeaders })).statusCode).toBe(404);
 
-    const res = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: { recruiter: 'rec@agency.test' } });
+    const res = await a.app.inject({
+      method: 'POST',
+      url: '/api/reports/match_1/signoff',
+      headers: await a.authHeader('recruiter', { email: 'rec@agency.test' }),
+      payload: { recruiter: 'spoofed@evil.test' },
+    });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ status: 'DELIVERED', signedOffBy: 'rec@agency.test' });
     await a.ctx.settle();
@@ -297,7 +309,10 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
   it('gate 2 OFF (via PUT /settings/hitl): report is delivered immediately', async () => {
     const a = await setup(true);
     expect((await a.app.inject({ method: 'GET', url: '/api/settings/hitl' })).json()).toEqual({ gate2Enabled: true, source: 'config' });
-    const put = await a.app.inject({ method: 'PUT', url: '/api/settings/hitl', payload: { gate2Enabled: false } });
+    // Changing settings is admin-only (section 13.2).
+    const denied = await a.app.inject({ method: 'PUT', url: '/api/settings/hitl', payload: { gate2Enabled: false } });
+    expect(denied.statusCode).toBe(403);
+    const put = await a.app.inject({ method: 'PUT', url: '/api/settings/hitl', headers: await a.authHeader('admin'), payload: { gate2Enabled: false } });
     expect(put.json()).toEqual({ gate2Enabled: false, source: 'setting' });
     expect((await a.app.inject({ method: 'GET', url: '/api/settings/hitl' })).json().gate2Enabled).toBe(false);
     expect(a.ctx.memory.AppSetting.find((s) => s.key === 'hitl.gate2Enabled')?.value).toBe(false);
@@ -318,7 +333,17 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
     const invalid = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, payload: { decision: 'MAYBE' } });
     expect(invalid.statusCode).toBe(400);
 
-    const res = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, payload: { decision: 'HIRED', decidedBy: 'client@acme.test' } });
+    // The client of the job records the decision; decidedBy comes from its token, not from the body.
+    const client = await a.authHeader('client', { clientName: 'Acme Fintech', email: 'client@acme.test' });
+    const other = await a.authHeader('client', { clientName: 'Globex', email: 'client@globex.test' });
+    const foreign = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, headers: other, payload: { decision: 'HIRED' } });
+    expect(foreign.statusCode).toBe(404);
+    const res = await a.app.inject({
+      method: 'POST',
+      url: `/api/reports/${reportId}/decision`,
+      headers: client,
+      payload: { decision: 'HIRED', decidedBy: 'spoofed@evil.test' },
+    });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ decision: 'HIRED', decidedBy: 'client@acme.test' });
     expect(match(a).state).toBe('HIRED');

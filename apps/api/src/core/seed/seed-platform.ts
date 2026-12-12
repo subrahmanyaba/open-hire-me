@@ -17,9 +17,11 @@
  */
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import type { FeatureContext } from '../contracts';
-import { DEMO_JOBS, DEMO_RECRUITER, strongAnswerScript } from './demo-data';
+import { DEMO_JOBS, strongAnswerScript } from './demo-data';
+import { formatDemoUsers, seedDemoUsers, withBearer, type SeededDemoUsers } from './demo-users';
 
 // Loosely-typed API payloads: the seed only reads a few well-known fields.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
 export interface SeedOptions {
@@ -48,6 +50,8 @@ export interface SeedSummary {
   pendingApprovals: number;
   candidates: DemoCandidate[];
   links: { schedule: string | null; interview: string | null; report: string | null; inbox: string };
+  /** Demo logins (section 13.1). */
+  demoUsers?: Pick<SeededDemoUsers, 'users' | 'password'>;
 }
 
 export class SeedError extends Error {}
@@ -83,13 +87,17 @@ async function settle(ctx: FeatureContext, done: () => Promise<boolean>, timeout
 export async function seedPlatform(app: FastifyInstance, ctx: FeatureContext, options: SeedOptions = {}): Promise<SeedSummary> {
   const log = options.log ?? (() => {});
   const timeoutMs = options.timeoutMs ?? 60_000;
+  // Auth (section 13): ensure the demo users, then drive the API as the demo recruiter.
+  const demo = await seedDemoUsers(ctx);
+  const demoUsers = { users: demo.users, password: demo.password };
+  app = withBearer(app, demo.recruiterToken);
   const get = <T = Json>(url: string) => call<T>(app, 'GET', url);
   const post = <T = Json>(url: string, body: unknown = {}) => call<T>(app, 'POST', url, body);
 
   const existing = (await get<{ items: Json[] }>('/jobs')).items;
   if (existing.length > 0 && !options.force) {
     log(`[seed] ${existing.length} job(s) already present - skipping (use --force to seed again)`);
-    return { ...(await describeDemo(app)), skipped: true };
+    return { ...(await describeDemo(app)), skipped: true, demoUsers };
   }
 
   // 1. Onboard three jobs through the real OnboardingAgent.
@@ -108,7 +116,7 @@ export async function seedPlatform(app: FastifyInstance, ctx: FeatureContext, op
   await settle(ctx, async () => true, timeoutMs, 'onboarding events');
   if ((await batchesFor()).length === 0) {
     log('[seed] batch threshold not reached - triggering a MANUAL sourcing batch');
-    await post('/sourcing/batches/run', { jobIds: [...jobIds], requestedBy: DEMO_RECRUITER });
+    await post('/sourcing/batches/run', { jobIds: [...jobIds] });
   }
   await settle(ctx, async () => (await batchesFor()).every((b) => b.status === 'COMPLETED' || b.status === 'FAILED'), timeoutMs, 'sourcing batch');
   const batches = await batchesFor();
@@ -144,7 +152,7 @@ export async function seedPlatform(app: FastifyInstance, ctx: FeatureContext, op
   const threadOf = async (matchId: string) => (await get<{ items: Json[] }>('/inbox')).items.find((t) => t.matchId === matchId);
 
   for (const c of candidates) {
-    await post(`/matches/${c.matchId}/approve`, { recruiter: DEMO_RECRUITER, note: 'Seeded demo approval' });
+    await post(`/matches/${c.matchId}/approve`, { note: 'Seeded demo approval' });
   }
   await settle(ctx, async () => (await Promise.all(candidates.map((c) => threadOf(c.matchId)))).every(Boolean), timeoutMs, 'initial outreach');
   for (const c of candidates) c.threadId = (await threadOf(c.matchId))!.id;
@@ -191,7 +199,7 @@ export async function seedPlatform(app: FastifyInstance, ctx: FeatureContext, op
   for (const c of candidates) c.state = await stateOf(c.matchId);
   const summary = await describeDemo(app, candidates);
   log(`[seed] done: ${summary.jobs.length} jobs, ${summary.pendingApprovals} pending approvals, ${candidates.length} mid-pipeline candidates`);
-  return { ...summary, skipped: false };
+  return { ...summary, skipped: false, demoUsers };
 }
 
 /** Collects demo links/tokens from the current data (also used when the seed is skipped). */
@@ -259,6 +267,7 @@ export function formatSeedSummary(s: SeedSummary, webBaseUrl: string): string {
     `  Slot picker (ACKNOWLEDGED): ${url(s.links.schedule)}`,
     `  Interview room (SLOT_SELECTED): ${url(s.links.interview)}`,
     `  Client report            : ${url(s.links.report)}`,
+    ...(s.demoUsers ? ['', ...formatDemoUsers(s.demoUsers)] : []),
     '===========================================',
     '',
   ];

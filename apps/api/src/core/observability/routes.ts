@@ -32,7 +32,7 @@ type ReadinessProbe = () => Promise<{ ok: boolean; checks: Record<string, unknow
 export async function registerObservabilityRoutes(app: FastifyInstance, ctx: FeatureContext): Promise<void> {
   const repo = createObservabilityRepository(ctx);
 
-  app.get('/health', async () => ({
+  app.get('/health', { config: { public: true } }, async () => ({
     status: 'ok',
     time: ctx.clock().toISOString(),
     dataDriver: ctx.mode,
@@ -42,7 +42,7 @@ export async function registerObservabilityRoutes(app: FastifyInstance, ctx: Fea
   }));
 
   // Readiness: 200 when every dependency answers, 503 otherwise (load balancers / compose healthchecks).
-  app.get('/ready', async (_req, reply) => {
+  app.get('/ready', { config: { public: true } }, async (_req, reply) => {
     const probe = (ctx as FeatureContext & { readiness?: ReadinessProbe }).readiness;
     const result = probe ? await probe() : { ok: true, checks: {} };
     return reply.status(result.ok ? 200 : 503).send({ status: result.ok ? 'ready' : 'not_ready', ...result });

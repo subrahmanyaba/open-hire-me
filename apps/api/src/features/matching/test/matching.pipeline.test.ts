@@ -319,7 +319,9 @@ describe('HITL gate 1 API', () => {
     const res = await t.app.inject({
       method: 'POST',
       url: `/api/matches/${m.id}/approve`,
-      payload: { recruiter: 'rita@globex.test', note: 'Great fit' },
+      // Identity comes from the JWT; a spoofed body `recruiter` is ignored.
+      headers: await t.authHeader('recruiter', { email: 'rita@globex.test' }),
+      payload: { recruiter: 'mallory@evil.test', note: 'Great fit' },
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ state: 'PENDING_HITL_APPROVAL', approvedBy: 'rita@globex.test', approvalNote: 'Great fit' });
@@ -349,7 +351,8 @@ describe('HITL gate 1 API', () => {
     const res = await t.app.inject({
       method: 'POST',
       url: `/api/matches/${m.id}/reject`,
-      payload: { recruiter: 'rita@globex.test', reason: 'Not enough domain depth' },
+      headers: await t.authHeader('recruiter', { email: 'rita@globex.test' }),
+      payload: { recruiter: 'mallory@evil.test', reason: 'Not enough domain depth' },
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ state: 'REJECTED', rejectedBy: 'rita@globex.test', rejectedReason: 'Not enough domain depth' });

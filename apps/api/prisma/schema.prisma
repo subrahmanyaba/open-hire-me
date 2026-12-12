@@ -190,6 +190,9 @@ model SourcedCandidate {
   provenance    Json
   embedding     Unsupported("vector(1536)")?
   embeddingJson Json?
+  /// Privacy tombstone: set when the candidate's PII was erased (DELETE /api/candidates/:id or the retention job).
+  /// The row stays (scores, states and audit history keep their foreign keys) but holds no personal data.
+  erasedAt      DateTime?
   lastSeenAt    DateTime @default(now())
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -261,7 +264,8 @@ model OutreachThread {
   subject                String
   /// OPEN | AWAITING_REPLY | SCHEDULING | SCHEDULED | DECLINED | CLOSED
   status                 String    @default("OPEN")
-  scheduleToken          String?   @unique
+  /// SHA-256 hex of the schedule token. The raw token exists only in the link emailed to the candidate.
+  scheduleTokenHash      String?   @unique
   scheduleTokenExpiresAt DateTime?
   lastMessageAt          DateTime  @default(now())
   createdAt              DateTime  @default(now())
@@ -305,7 +309,8 @@ model InterviewSlot {
   startsAt        DateTime
   durationMinutes Int       @default(30)
   bookedMatchId   String?   @unique
-  interviewToken  String?   @unique
+  /// SHA-256 hex of the interview token (raw token only in the confirmation email / booking response).
+  interviewTokenHash String? @unique
   bookedAt        DateTime?
   createdAt       DateTime  @default(now())
 
@@ -316,7 +321,13 @@ model InterviewSession {
   id             String                 @id @default(cuid())
   matchId        String                 @unique
   slotId         String?                @unique
-  interviewToken String                 @unique
+  /// SHA-256 hex of the interview token (never the raw token).
+  interviewTokenHash String             @unique
+  /// Candidate link expiry (booking + INTERVIEW_LINK_TTL_HOURS, never before 24h after the slot ends) -> 410 LINK_EXPIRED
+  linkExpiresAt  DateTime?
+  /// Set by POST /api/interviews/:sessionId/revoke-link (or erasure) -> 410 LINK_REVOKED
+  linkRevokedAt  DateTime?
+  linkRevokedBy  String?
   status         InterviewSessionStatus @default(NOT_STARTED)
   /// CHAT today; VOICE/VIDEO via InterviewModalityAdapter later
   modality       String                 @default("CHAT")
@@ -486,4 +497,31 @@ model DeadLetter {
 
   @@index([queue, createdAt])
   @@index([correlationId])
+}
+
+// ---------------------------------------------------------------------------
+// Authentication (docs/CONTRACTS.md section 13)
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  admin
+  recruiter
+  client
+}
+
+/// Platform user. Email is stored lower-cased; passwordHash = scrypt$N$r$p$saltB64$hashB64.
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  role         UserRole
+  /// Only for role=client: equals Job.client of the jobs this user may see.
+  clientName   String?
+  passwordHash String
+  active       Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([role])
 }
