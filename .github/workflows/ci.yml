@@ -96,7 +96,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      - run: npm ci
+      - run: npm ci --include=dev  # job-level NODE_ENV=production would otherwise skip build tools (tsup)
       - run: npm run build -w @platform/api
       - name: Apply migrations
         run: npm run db:migrate:deploy
