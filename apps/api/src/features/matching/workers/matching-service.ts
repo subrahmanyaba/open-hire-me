@@ -25,6 +25,8 @@ import { redactProfile } from '../domain/redaction';
 import type { MatchingRepository } from '../repository/matching-repository';
 
 export const MATCHING_ACTOR = 'MatchingAgent';
+/** Recorded as approvedBy / audit actor when HITL gate 1 runs in an auto mode. */
+export const HITL_AUTO_ACTOR = 'system:hitl-gate1-auto';
 const SKIP_JOB_STATES = new Set(['CLOSED', 'PAUSED']);
 
 export interface MatchPairInput {
@@ -106,7 +108,26 @@ export class MatchingService {
     const pending = await this.transition(match, 'PENDING_HITL_APPROVAL', {}, MATCHING_ACTOR, undefined, [
       outboxMessage(EVENTS.MATCH_PENDING_APPROVAL, { matchId: match.id, jobId: match.jobId, candidateId: match.candidateId }, match.id),
     ]);
+    if (this.isAutoApprovable(pending)) await this.autoApprove(pending);
     return { status: 'processed', matchId: pending.id, state: pending.state };
+  }
+
+  /** HITL gate 1 policy (HITL_GATE1_MODE / HITL_GATE1_AUTO_MIN_SCORE). */
+  private isAutoApprovable(match: JobMatch): boolean {
+    const { mode, autoMinScore } = this.ctx.config.hitlGate1;
+    if (mode === 'manual' || match.state !== 'PENDING_HITL_APPROVAL' || match.approvedAt) return false;
+    if (mode === 'auto_strong' && match.verdict !== 'STRONG_MATCH') return false;
+    return (match.overallScore ?? 0) >= autoMinScore;
+  }
+
+  /** System approval through the same path as a recruiter's, so audit + OUTREACH_APPROVED stay identical. */
+  private async autoApprove(match: JobMatch): Promise<void> {
+    const { mode, autoMinScore } = this.ctx.config.hitlGate1;
+    await this.approve(
+      match.id,
+      HITL_AUTO_ACTOR,
+      `Auto-approved (HITL_GATE1_MODE=${mode}, verdict ${match.verdict}, score ${match.overallScore}, min ${autoMinScore})`,
+    );
   }
 
   async processPair(input: MatchPairInput): Promise<ProcessOutcome> {
@@ -118,6 +139,11 @@ export class MatchingService {
     let match = await this.repo.createMatch(input);
     // A retry after a crash between the MATCHED and the next transition resumes instead of stranding the match.
     if (match.state === 'MATCHED' && match.verdict) return this.finishMatched(match);
+    // Same for a crash between PENDING_HITL_APPROVAL and the gate 1 auto-approval.
+    if (this.isAutoApprovable(match)) {
+      await this.autoApprove(match);
+      return { status: 'processed', matchId: match.id, state: match.state };
+    }
     if (match.state !== 'SOURCED') return { status: 'skipped', reason: `already ${match.state}`, matchId: match.id };
 
     // 1. PII redaction - before ANY scoring / embedding / LLM call.

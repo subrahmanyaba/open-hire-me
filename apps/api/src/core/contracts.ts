@@ -253,6 +253,12 @@ export interface AppConfig {
   sourcingCronEveryMs: number;
   sourcingBatchThreshold: number;
   scheduleLinkTtlHours: number;
+  /**
+   * HITL gate 1 (approve before outreach). manual: every match waits for a recruiter; auto_strong: STRONG_MATCH
+   * verdicts are approved by the system, BORDERLINE still waits; auto: every match that reaches the queue is approved.
+   * Auto-approval also requires overallScore >= autoMinScore.
+   */
+  hitlGate1: { mode: 'manual' | 'auto_strong' | 'auto'; autoMinScore: number };
   hitlGate2Enabled: boolean;
   /** Optional live web/API sourcing backend (sourcing's LiveWebSourceAdapter). */
   sourcingLiveWeb: { enabled: boolean; endpoint?: string; apiKey?: string };

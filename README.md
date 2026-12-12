@@ -122,13 +122,13 @@ slot picker, interview room). On most pages a **Trace** button opens the agent e
 | 2 | Dashboard | **Run Batch Sourcing Now** | A MANUAL batch: the ScreeningSourcingAgent searches the 3 simulated sources and MatchingAgent scores new candidates. Open `/sourcing` to see each profile's provenance (adapter, query, URL, confidence). |
 | 3 | *(optional)* **Jobs** → **New job** `/jobs/new` | paste any JD → submit | The OnboardingAgent returns boolean queries, must-have skills, a weighted rubric and an embedding within about a second (mock LLM). |
 | 4 | **Approvals** `/approvals` | pick a candidate | The **blind** review: redacted profile with cited quotes highlighted, rubric bars, hard constraints, fairness audit, and no name or contact details. |
-| 5 | Approvals | **Approve for Outreach** | HITL gate 1 is recorded. The ReachoutAgent writes and "sends" a personalised email. (Rejecting needs a reason.) |
+| 5 | Approvals | **Approve for Outreach** | HITL gate 1 is recorded. The ReachoutAgent writes and "sends" a personalised email. (Rejecting needs a reason. With `HITL_GATE1_MODE=auto_strong`/`auto` this step happens automatically.) |
 | 6 | **Candidate inbox** `/candidate/inbox` | open the newest thread | The email the candidate received. |
 | 7 | Inbox | **Simulate reply: Positive** (or type a reply) | The agent classifies the reply as `POSITIVE_ACK`, answers, and sends a time-limited **slot link**. Try *Question* too: it answers and waits. |
 | 8 | Inbox → slot link `/schedule/:token` | choose a slot → **Book** | The match moves to `SLOT_SELECTED` and you get the interview link. Expired links return 410, double booking returns 409. |
 | 9 | **Interview room** `/interview/:token` | **Start interview**, answer 6-8 questions | The interviewer adapts: vague answers get probed, strong answers get harder follow-ups. A *Turn x / N* counter shows progress. Detailed answers that mention the job's skills score high; one-liners score low. |
 | 10 | **Reports** `/reports` → the new report | – | Caliber gauge and dimension bars, risks, verified transcript quotes, recommendation, full audit trail. |
-| 11 | Report | **Sign off & deliver** | HITL gate 2. The match becomes `CLIENT_NOTIFIED`. (Gate 2 can be toggled on `/reports`; when off, briefs deliver immediately.) |
+| 11 | Report | **Sign off & deliver** | HITL gate 2. The match becomes `CLIENT_NOTIFIED`. (Gate 2 can be toggled on `/reports` or with `HITL_GATE2_MODE=auto`; when off, briefs deliver immediately.) |
 | 12 | Report | **Hired** (or **Rejected**) | The client decision is recorded and the match ends in `HIRED`. The dashboard counts update. |
 
 Shortcuts: steps 8-12 can start from the seeded candidates. Use the slot-picker, interview and report URLs from the
@@ -227,12 +227,26 @@ Everything is optional. Grouped and commented in [`.env.example`](.env.example).
 | `SOURCING_BATCH_THRESHOLD` | 3 | Onboarded jobs that trigger a batch |
 | `SOURCING_LIVE_WEB_ENABLED` / `_ENDPOINT` / `_API_KEY` | `false` | Optional live web/API sourcing adapter |
 | `SCHEDULE_LINK_TTL_HOURS` | 72 | Slot-link expiry |
-| `HITL_GATE2_ENABLED` | `true` | Default for gate 2 (the UI toggle overrides it) |
+| `HITL_GATE1_MODE` | `manual` | Gate 1 (approve before outreach): `manual`, `auto_strong` (STRONG_MATCH auto-approved, BORDERLINE waits) or `auto` (all auto-approved) |
+| `HITL_GATE1_AUTO_MIN_SCORE` | `0` | Score floor (0-100) for gate 1 auto-approval; below it the match waits for a recruiter |
+| `HITL_GATE2_MODE` | `manual` | Gate 2 (sign off the client report): `manual` or `auto`. The `/reports` toggle overrides it at runtime |
+| `HITL_GATE2_ENABLED` | `true` | Legacy boolean for gate 2, ignored when `HITL_GATE2_MODE` is set |
 | `SEED_ON_BOOT` / `SEED_ON_START` | `true` in memory mode / `true` (Docker) | Seed the demo |
 | `API_PORT`, `API_HOST`, `CORS_ORIGINS`, `WEB_BASE_URL` | 4000, 0.0.0.0, `WEB_BASE_URL`, `http://localhost:3000` | HTTP |
 | `LOG_LEVEL` | `info` | pino log level |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:4000/api` | Where the browser reaches the API |
 | `PLATFORM_API_URL`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `MCP_AUTH_TOKEN` | see [MCP](#drive-it-from-claude-mcp) | MCP server |
+
+### Human checkpoints: manual or automatic
+
+| Checkpoint | When | Manual (default) | Automatic |
+|---|---|---|---|
+| Gate 1 | After matching, **before the first outreach email** | `HITL_GATE1_MODE=manual` | `auto_strong` (only STRONG_MATCH) or `auto` (everything that passes screening), optionally with `HITL_GATE1_AUTO_MIN_SCORE` |
+| Gate 2 | After the interview, **before the client sees the report** | `HITL_GATE2_MODE=manual` | `HITL_GATE2_MODE=auto` |
+
+Fully hands-off pipeline: `HITL_GATE1_MODE=auto` and `HITL_GATE2_MODE=auto`. Automatic approvals go through the same
+code path as a recruiter's (same audit row, same events), recorded with actor `system:hitl-gate1-auto`, so every
+decision stays traceable. Matches left waiting can still be approved or rejected by hand.
 
 ---
 
@@ -465,7 +479,9 @@ deterministic code that the model cannot override.
     mustHaveCoverage = matched must-haves / total must-haves
   verdict: any hard constraint failed → REJECT; overall ≥ 70 → STRONG_MATCH; ≥ 50 → BORDERLINE; else REJECT
   ```
-- **Output:** STRONG_MATCH / BORDERLINE → `PENDING_HITL_APPROVAL` (gate 1); REJECT → `REJECTED`.
+- **Output:** STRONG_MATCH / BORDERLINE → `PENDING_HITL_APPROVAL` (gate 1); REJECT → `REJECTED`. In an auto gate 1 mode the
+  matching service then approves qualifying matches itself (actor `system:hitl-gate1-auto`, same audit row and
+  `OUTREACH_APPROVED` event as a recruiter approval).
 - **Guardrails:** every quoted piece of evidence must appear **verbatim** in the redacted profile (case- and
   whitespace-insensitive) or it is dropped. A criterion scored high with no verified quote is capped. Fairness notes
   record what was withheld and why. A test spies on the LLM provider to prove no PII reaches it.

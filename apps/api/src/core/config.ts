@@ -51,6 +51,9 @@ const EnvSchema = z.object({
   SOURCING_CRON_EVERY_MS: z.coerce.number().int().positive().default(300_000),
   SOURCING_BATCH_THRESHOLD: z.coerce.number().int().positive().default(3),
   SCHEDULE_LINK_TTL_HOURS: z.coerce.number().positive().default(72),
+  HITL_GATE1_MODE: z.enum(['manual', 'auto_strong', 'auto']).default('manual'),
+  HITL_GATE1_AUTO_MIN_SCORE: z.coerce.number().min(0).max(100).default(0),
+  HITL_GATE2_MODE: z.enum(['manual', 'auto']).optional(),
   HITL_GATE2_ENABLED: zBooleanish.default(true),
   SOURCING_LIVE_WEB_ENABLED: zBooleanish.default(false),
   SOURCING_LIVE_WEB_ENDPOINT: z.string().url().optional(),
@@ -93,7 +96,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     sourcingCronEveryMs: e.SOURCING_CRON_EVERY_MS,
     sourcingBatchThreshold: e.SOURCING_BATCH_THRESHOLD,
     scheduleLinkTtlHours: e.SCHEDULE_LINK_TTL_HOURS,
-    hitlGate2Enabled: e.HITL_GATE2_ENABLED,
+    hitlGate1: { mode: e.HITL_GATE1_MODE, autoMinScore: e.HITL_GATE1_AUTO_MIN_SCORE },
+    // HITL_GATE2_MODE (manual|auto) wins when set; HITL_GATE2_ENABLED stays for backward compatibility.
+    hitlGate2Enabled: e.HITL_GATE2_MODE ? e.HITL_GATE2_MODE === 'manual' : e.HITL_GATE2_ENABLED,
     sourcingLiveWeb: {
       enabled: e.SOURCING_LIVE_WEB_ENABLED,
       endpoint: e.SOURCING_LIVE_WEB_ENDPOINT,
