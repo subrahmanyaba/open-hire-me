@@ -6,8 +6,11 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
   createBullMQQueueFactory,
+  createId,
+  createLLMGateway,
   createLLMProvider,
   createMemoryQueueFactory,
+  errorMessage,
   EventBus,
   MockLLMProvider,
   SinkAgentRunLogger,
@@ -15,9 +18,10 @@ import {
   type AgentRunRecord,
   type AuditRecord,
   type EventEnvelope,
+  type LLMGateway,
   type LLMProvider,
   type MemoryQueueFactory,
-  type QueueErrorHandler,
+  type QueueFailure,
   type QueueFactory,
 } from '@platform/shared';
 import { createClientFeedbackFeature } from '../features/client-feedback/index';
@@ -27,6 +31,8 @@ import { createOnboardingFeature } from '../features/onboarding/index';
 import { createOutreachFeature } from '../features/outreach/index';
 import { createSourcingFeature } from '../features/sourcing/index';
 import { testConfig } from './config';
+import { createJsonLogger, createSwappableLogger, type CoreLogger, type LogLevel } from './logger';
+import { createOutboxRelay, type OutboxRelay } from './outbox/relay';
 import {
   createMemoryStore,
   EVENTS_QUEUE,
@@ -52,7 +58,33 @@ export function createFeatureModules(): FeatureModule[] {
 }
 
 export interface Container extends FeatureContext {
+  /** Core logger (pino-compatible). buildServer() swaps in Fastify's pino logger via useLogger(). */
+  log: CoreLogger;
+  useLogger(logger: CoreLogger): void;
+  /**
+   * Outbox relay bound to this container (NOT started). Tests drain it in settle(); the entrypoints (main.ts,
+   * worker.ts) call `container.outbox.start()`; close() stops it.
+   */
+  outbox: OutboxRelay;
+  /** The LLM gateway when running against a real provider (null in mock mode / when a provider is injected). */
+  llmGateway: LLMGateway | null;
+  /** Readiness probe: pings Postgres / Redis when in use and reports LLM gateway breaker state. */
+  readiness(): Promise<Readiness>;
+  /** Records a permanently failed queue job (DeadLetter row) and logs it. Wired into the queue error handler. */
+  recordQueueFailure(failure: QueueFailure): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface ReadinessCheck {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+  detail?: unknown;
+}
+
+export interface Readiness {
+  ok: boolean;
+  checks: Record<string, ReadinessCheck>;
 }
 
 export interface ContainerOptions {
@@ -61,6 +93,7 @@ export interface ContainerOptions {
   memory?: MemoryStore;
   queue?: QueueFactory & { closeAll?: () => Promise<void> };
   prisma?: PrismaClient;
+  logger?: CoreLogger;
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +127,7 @@ export function agentRunToRow(r: AgentRunRecord): AgentRun {
     output: json(r.output),
     startedAt: r.startedAt,
     finishedAt: r.finishedAt,
+    correlationId: r.correlationId ?? null,
     createdAt: r.finishedAt,
   };
 }
@@ -108,14 +142,16 @@ export function auditToRow(r: AuditRecord): AuditLog {
     before: json(r.before),
     after: json(r.after),
     metadata: json(r.metadata),
+    correlationId: r.correlationId ?? null,
     createdAt: r.createdAt,
   };
 }
 
-const logQueueFailure: QueueErrorHandler = (f) => {
-  const msg = f.error instanceof Error ? f.error.message : String(f.error);
-  console.error(`[queue:${f.queue}] job ${f.jobId} (${f.name}) failed attempt ${f.attemptsMade}${f.final ? ' (final)' : ''}: ${msg}`);
-};
+function defaultLogLevel(config: AppConfig): LogLevel {
+  const env = process.env.LOG_LEVEL as LogLevel | undefined;
+  if (env) return env;
+  return config.nodeEnv === 'test' ? 'silent' : 'info';
+}
 
 // ---------------------------------------------------------------------------
 // createContainer
@@ -124,6 +160,9 @@ const logQueueFailure: QueueErrorHandler = (f) => {
 export function createContainer(config: AppConfig, options: ContainerOptions = {}): Container {
   const clock = options.clock ?? (() => new Date());
   const memory = options.memory ?? createMemoryStore();
+  const log = createSwappableLogger(options.logger ?? createJsonLogger(defaultLogLevel(config), { service: 'api' }));
+  // Late-bound so the queue error handler can reach the dead-letter writer defined below.
+  let onQueueFailure: (f: QueueFailure) => void = () => undefined;
 
   const db =
     config.dataDriver === 'prisma'
@@ -133,22 +172,39 @@ export function createContainer(config: AppConfig, options: ContainerOptions = {
   const queue =
     options.queue ??
     (config.queueDriver === 'bullmq'
-      ? createBullMQQueueFactory({ redisUrl: config.redisUrl, onError: logQueueFailure })
-      : createMemoryQueueFactory({ onError: logQueueFailure }));
+      ? createBullMQQueueFactory({ redisUrl: config.redisUrl, onError: (f) => onQueueFailure(f) })
+      : createMemoryQueueFactory({ onError: (f) => onQueueFailure(f) }));
 
-  const llm =
-    options.llm ??
-    createLLMProvider({
-      mode: config.mockLlm ? 'mock' : config.llmProvider,
-      apiKey: config.llmProvider === 'anthropic' ? config.anthropicApiKey : config.openaiApiKey,
-      model: config.llmProvider === 'anthropic' ? config.anthropicModel : config.openaiModel,
-      onFallback: (reason) => console.warn(`[llm] ${reason}`),
+  // Real-LLM mode goes through the LLM gateway (routing per agent, retries, breaker, fallback, limits, budget).
+  // Mock mode (and tests, which inject a MockLLMProvider) use the deterministic provider directly.
+  let llmGateway: LLMGateway | null = null;
+  let llm: LLMProvider;
+  if (options.llm) llm = options.llm;
+  else if (config.mockLlm || !config.llmGateway[config.llmProvider]?.apiKey) {
+    if (!config.mockLlm) log.warn({ component: 'llm' }, `No API key for LLM provider '${config.llmProvider}'; using MockLLMProvider`);
+    llm = createLLMProvider({ mode: 'mock' });
+  } else {
+    const llmLog = log.child({ component: 'llm-gateway' });
+    llmGateway = createLLMGateway({ ...config.llmGateway, mode: config.llmProvider }, {
+      onFallback: (reason) => llmLog.warn(reason),
+      onEvent: (event) => {
+        const { error, ...rest } = event as { error?: unknown } & Record<string, unknown>;
+        llmLog.warn({ ...rest, ...(error ? { err: error } : {}) }, `llm gateway: ${event.type}`);
+      },
     });
+    llm = llmGateway;
+  }
 
   const eventBus = new EventBus<EventPayloads>(queue<EventEnvelope>(EVENTS_QUEUE), {
     clock,
-    onHandlerError: (error, envelope, subscriber) =>
-      console.error(`[event-bus] '${subscriber}' failed handling ${envelope.event} (${envelope.eventId})`, error),
+    queueFactory: queue,
+    onHandlerError: (error, envelope, subscriber, info) =>
+      log
+        .child({ correlationId: envelope.correlationId, component: 'event-bus' })
+        .warn(
+          { err: error, event: envelope.event, eventId: envelope.eventId, subscriber, attempt: info.attempt, final: info.final },
+          `subscriber '${subscriber}' failed handling ${envelope.event}`,
+        ),
   });
 
   const audit = new SinkAuditLogger(async (record) => {
@@ -163,6 +219,7 @@ export function createContainer(config: AppConfig, options: ContainerOptions = {
           before: jsonInput(record.before),
           after: jsonInput(record.after),
           metadata: jsonInput(record.metadata),
+          correlationId: record.correlationId,
           createdAt: record.createdAt,
         },
       });
@@ -192,6 +249,7 @@ export function createContainer(config: AppConfig, options: ContainerOptions = {
           output: jsonInput(record.output),
           startedAt: record.startedAt,
           finishedAt: record.finishedAt,
+          correlationId: record.correlationId ?? null,
         },
       });
     } else {
@@ -199,7 +257,34 @@ export function createContainer(config: AppConfig, options: ContainerOptions = {
     }
   });
 
-  return {
+  /** Dead-letter: a job that exhausted its attempts becomes a DeadLetter row (memory or Postgres). */
+  async function recordQueueFailure(f: QueueFailure): Promise<void> {
+    const l = log.child({ correlationId: f.correlationId ?? null, component: 'queue', queue: f.queue });
+    if (!f.final) {
+      l.warn({ err: f.error, jobId: f.jobId, name: f.name, attemptsMade: f.attemptsMade }, `job failed; will retry`);
+      return;
+    }
+    l.error({ err: f.error, jobId: f.jobId, name: f.name, attemptsMade: f.attemptsMade }, `job failed permanently (dead-lettered)`);
+    const row = {
+      id: createId('dlq'),
+      queue: f.queue,
+      jobId: f.jobId,
+      name: f.name,
+      error: errorMessage(f.error).slice(0, 4000),
+      attempts: f.attemptsMade,
+      correlationId: f.correlationId ?? null,
+      createdAt: clock(),
+    };
+    try {
+      if (db) await db.deadLetter.create({ data: { ...row, payload: jsonInput(f.data) } });
+      else memory.DeadLetter.push({ ...row, payload: json(f.data) });
+    } catch (err) {
+      l.error({ err }, 'could not persist dead letter');
+    }
+  }
+  onQueueFailure = (f) => void recordQueueFailure(f);
+
+  const ctx: FeatureContext = {
     db,
     mode: db ? 'prisma' : 'memory',
     memory,
@@ -210,7 +295,44 @@ export function createContainer(config: AppConfig, options: ContainerOptions = {
     agentRuns,
     config,
     clock,
+  };
+  const outbox = createOutboxRelay({ ...ctx, log }, { intervalMs: config.outbox?.intervalMs, batchSize: config.outbox?.batchSize });
+
+  async function probe(fn: () => Promise<unknown>): Promise<ReadinessCheck> {
+    const started = Date.now();
+    try {
+      await Promise.race([fn(), new Promise((_, reject) => setTimeout(() => reject(new Error('timed out after 2000ms')), 2000).unref?.())]);
+      return { ok: true, latencyMs: Date.now() - started };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - started, error: errorMessage(err) };
+    }
+  }
+
+  async function readiness(): Promise<Readiness> {
+    const checks: Record<string, ReadinessCheck> = {};
+    checks.database = db ? await probe(() => db.$queryRaw`SELECT 1`) : { ok: true, detail: 'memory' };
+    const ping = (queue as { ping?: () => Promise<void> }).ping;
+    checks.queue = ping ? await probe(() => ping()) : { ok: true, detail: config.queueDriver };
+    if (llmGateway) {
+      const providers = llmGateway.health();
+      // An open breaker on the primary is degraded-but-serving when a fallback is closed.
+      checks.llm = { ok: providers.some((p) => p.circuit !== 'OPEN'), detail: { mode: 'gateway', providers } };
+    } else {
+      checks.llm = { ok: true, detail: { mode: llm.name } };
+    }
+    return { ok: Object.values(checks).every((c) => c.ok), checks };
+  }
+
+  return {
+    ...ctx,
+    log,
+    useLogger: (next) => log.use(next),
+    outbox,
+    llmGateway,
+    readiness,
+    recordQueueFailure,
     async close() {
+      await outbox.stop();
       await (queue as { closeAll?: () => Promise<void> }).closeAll?.();
       await db?.$disconnect();
     },
@@ -228,7 +350,10 @@ export interface TestContext extends Container {
   queue: MemoryQueueFactory;
   mode: 'memory';
   db: null;
-  /** Drains every queue (incl. the event bus) until the whole pipeline is idle. */
+  /**
+   * Drains every queue (incl. the event bus and per-subscriber deliveries) AND the outbox relay until the
+   * whole pipeline is idle. Retries waiting on backoff stay delayed until `advanceTime()` passes them.
+   */
   settle(timeoutMs?: number): Promise<void>;
   /** Fixed-clock controls. */
   setNow(at: Date | string): void;
@@ -251,11 +376,12 @@ export function createTestContext(overrides: TestContextOverrides = {}): TestCon
   let now = new Date(overrides.now ?? TEST_NOW).getTime();
   const clock = () => new Date(now);
   const llm = overrides.llm ?? new MockLLMProvider();
+  let containerRef: Container | undefined;
   const queue = createMemoryQueueFactory({
     enableTimers: false,
-    onError: (f) => {
-      if (f.final) logQueueFailure(f);
-    },
+    // Virtual time for retry backoff: a failed attempt waits until advanceTime() passes its retry time.
+    clock: () => now,
+    onError: (f) => void containerRef?.recordQueueFailure(f),
   });
   const container = createContainer(testConfig(overrides.config), {
     clock,
@@ -263,13 +389,23 @@ export function createTestContext(overrides: TestContextOverrides = {}): TestCon
     queue,
     memory: overrides.memory ?? createMemoryStore(),
   });
+  containerRef = container;
+  async function settle(timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      await queue.drainAll(Math.max(1, deadline - Date.now()));
+      const flushed = await container.outbox.drain();
+      if (flushed.processed === 0) return;
+      if (Date.now() > deadline) throw new Error(`settle() timed out after ${timeoutMs}ms`);
+    }
+  }
   return {
     ...container,
     db: null,
     mode: 'memory',
     llm,
     queue,
-    settle: (timeoutMs?: number) => queue.drainAll(timeoutMs),
+    settle,
     setNow(at) {
       now = new Date(at).getTime();
     },

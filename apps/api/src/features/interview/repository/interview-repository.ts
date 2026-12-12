@@ -4,15 +4,15 @@
  * (SLOT_SELECTED -> INTERVIEW_IN_PROGRESS -> SCORED).
  */
 import { Prisma, type PrismaClient } from '@prisma/client';
-import { createId } from '@platform/shared';
+import { ConflictError, createId } from '@platform/shared';
 import type {
   InterviewMessage,
   InterviewSession,
   InterviewSlot,
   Job,
   JobMatch,
-  MatchState,
   MemoryStore,
+  TxWrites,
 } from '../../../core/contracts';
 
 export type SessionPatch = Partial<
@@ -68,8 +68,12 @@ export interface InterviewRepository {
   updateSession(id: string, patch: SessionPatch, expect?: SessionExpectation): Promise<InterviewSession | null>;
   addMessage(data: NewMessage): Promise<InterviewMessage>;
   listMessages(sessionId: string): Promise<InterviewMessage[]>;
-  /** Compare-and-set on JobMatch.state; false when the match is no longer in `from`. */
-  transitionMatch(matchId: string, from: MatchState, to: MatchState): Promise<boolean>;
+  /**
+   * The same compare-and-set session update as `updateSession`, packaged as extra writes for core
+   * `transitionMatch` (committed in the match transition's transaction; throws ConflictError if `expect` fails).
+   */
+  sessionWrites(id: string, patch: SessionPatch, expect: SessionExpectation): TxWrites;
+  // (JobMatch transitions go through core `transitionMatch` - audit + outbox in the same transaction.)
 }
 
 // ---------------------------------------------------------------------------
@@ -170,14 +174,19 @@ export class InMemoryInterviewRepository implements InterviewRepository {
     return this.m.InterviewMessage.filter((x) => x.sessionId === sessionId).map(clone);
   }
 
-  async transitionMatch(matchId: string, from: MatchState, to: MatchState) {
-    const row = this.m.JobMatch.find((x) => x.id === matchId);
-    if (!row || row.state !== from) return false;
-    const now = this.clock();
-    row.state = to;
-    row.stateChangedAt = now;
-    row.updatedAt = now;
-    return true;
+  sessionWrites(id: string, patch: SessionPatch, expect: SessionExpectation): TxWrites {
+    return {
+      memory: (m) => {
+        const row = m.InterviewSession.find((s) => s.id === id);
+        if (!row || (expect.status !== undefined && row.status !== expect.status) || (expect.currentTurn !== undefined && row.currentTurn !== expect.currentTurn)) {
+          throw new ConflictError('Interview session changed concurrently');
+        }
+        const jsonKeys = ['plan', 'signals', 'scoreBreakdown', 'evidence'] as const;
+        const next: SessionPatch = { ...patch };
+        for (const k of jsonKeys) if (k in patch) next[k] = toJson(patch[k]);
+        Object.assign(row, next, { updatedAt: this.clock() });
+      },
+    };
   }
 }
 
@@ -187,6 +196,32 @@ export class InMemoryInterviewRepository implements InterviewRepository {
 
 const jsonInput = (v: unknown): Prisma.InputJsonValue | typeof Prisma.DbNull =>
   v === undefined || v === null ? Prisma.DbNull : (JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue);
+
+function sessionData(patch: SessionPatch): Prisma.InterviewSessionUpdateManyMutationInput {
+  return {
+    ...(patch.status !== undefined && { status: patch.status }),
+    ...(patch.currentTurn !== undefined && { currentTurn: patch.currentTurn }),
+    ...(patch.maxTurns !== undefined && { maxTurns: patch.maxTurns }),
+    ...('plan' in patch && { plan: jsonInput(patch.plan) }),
+    ...('signals' in patch && { signals: jsonInput(patch.signals) }),
+    ...('caliberScore' in patch && { caliberScore: patch.caliberScore }),
+    ...('scoreBreakdown' in patch && { scoreBreakdown: jsonInput(patch.scoreBreakdown) }),
+    ...(patch.strengths !== undefined && { strengths: patch.strengths }),
+    ...(patch.redFlags !== undefined && { redFlags: patch.redFlags }),
+    ...('evidence' in patch && { evidence: jsonInput(patch.evidence) }),
+    ...('summary' in patch && { summary: patch.summary }),
+    ...('startedAt' in patch && { startedAt: patch.startedAt }),
+    ...('completedAt' in patch && { completedAt: patch.completedAt }),
+  };
+}
+
+function sessionWhere(id: string, expect: SessionExpectation): Prisma.InterviewSessionWhereInput {
+  return {
+    id,
+    ...(expect.status !== undefined && { status: expect.status }),
+    ...(expect.currentTurn !== undefined && { currentTurn: expect.currentTurn }),
+  };
+}
 
 export class PrismaInterviewRepository implements InterviewRepository {
   constructor(
@@ -236,31 +271,18 @@ export class PrismaInterviewRepository implements InterviewRepository {
   }
 
   async updateSession(id: string, patch: SessionPatch, expect: SessionExpectation = {}) {
-    const data: Prisma.InterviewSessionUpdateManyMutationInput = {
-      ...(patch.status !== undefined && { status: patch.status }),
-      ...(patch.currentTurn !== undefined && { currentTurn: patch.currentTurn }),
-      ...(patch.maxTurns !== undefined && { maxTurns: patch.maxTurns }),
-      ...('plan' in patch && { plan: jsonInput(patch.plan) }),
-      ...('signals' in patch && { signals: jsonInput(patch.signals) }),
-      ...('caliberScore' in patch && { caliberScore: patch.caliberScore }),
-      ...('scoreBreakdown' in patch && { scoreBreakdown: jsonInput(patch.scoreBreakdown) }),
-      ...(patch.strengths !== undefined && { strengths: patch.strengths }),
-      ...(patch.redFlags !== undefined && { redFlags: patch.redFlags }),
-      ...('evidence' in patch && { evidence: jsonInput(patch.evidence) }),
-      ...('summary' in patch && { summary: patch.summary }),
-      ...('startedAt' in patch && { startedAt: patch.startedAt }),
-      ...('completedAt' in patch && { completedAt: patch.completedAt }),
-    };
-    const res = await this.db.interviewSession.updateMany({
-      where: {
-        id,
-        ...(expect.status !== undefined && { status: expect.status }),
-        ...(expect.currentTurn !== undefined && { currentTurn: expect.currentTurn }),
-      },
-      data,
-    });
+    const res = await this.db.interviewSession.updateMany({ where: sessionWhere(id, expect), data: sessionData(patch) });
     if (res.count === 0) return null;
     return this.findSessionById(id);
+  }
+
+  sessionWrites(id: string, patch: SessionPatch, expect: SessionExpectation): TxWrites {
+    return {
+      prisma: async (tx) => {
+        const res = await tx.interviewSession.updateMany({ where: sessionWhere(id, expect), data: sessionData(patch) });
+        if (res.count === 0) throw new ConflictError('Interview session changed concurrently');
+      },
+    };
   }
 
   addMessage(data: NewMessage) {
@@ -277,13 +299,5 @@ export class PrismaInterviewRepository implements InterviewRepository {
 
   listMessages(sessionId: string) {
     return this.db.interviewMessage.findMany({ where: { sessionId }, orderBy: [{ turn: 'asc' }, { createdAt: 'asc' }] });
-  }
-
-  async transitionMatch(matchId: string, from: MatchState, to: MatchState) {
-    const res = await this.db.jobMatch.updateMany({
-      where: { id: matchId, state: from },
-      data: { state: to, stateChangedAt: this.clock() },
-    });
-    return res.count > 0;
   }
 }

@@ -60,6 +60,19 @@ export class InvalidTransitionError extends AppError {
   }
 }
 
+/**
+ * Transient precondition failure: the work cannot run *yet* (e.g. an upstream state has not been reached).
+ * Queue/event handlers throw it instead of skipping, so the job is retried with backoff and its
+ * idempotency key is not burned.
+ */
+export class NotReadyError extends AppError {
+  readonly retryable = true;
+
+  constructor(message: string, details?: unknown) {
+    super('NOT_READY', message, 409, details);
+  }
+}
+
 export function isAppError(err: unknown): err is AppError {
   return err instanceof AppError;
 }

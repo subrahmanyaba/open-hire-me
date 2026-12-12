@@ -98,6 +98,12 @@ enum AgentRunStatus {
   FAILED
 }
 
+enum OutboxStatus {
+  PENDING
+  PUBLISHED
+  FAILED
+}
+
 // ---------------------------------------------------------------------------
 // Onboarding
 // ---------------------------------------------------------------------------
@@ -407,12 +413,15 @@ model AgentRun {
   output        Json?
   startedAt     DateTime
   finishedAt    DateTime
+  /// Request/workflow correlation id (HTTP x-correlation-id -> outbox -> event -> worker)
+  correlationId String?
   createdAt     DateTime       @default(now())
 
   @@index([jobId])
   @@index([candidateId])
   @@index([batchId])
   @@index([matchId])
+  @@index([correlationId])
   @@index([createdAt])
 }
 
@@ -424,10 +433,12 @@ model AuditLog {
   entityId   String
   before     Json?
   after      Json?
-  metadata   Json?
-  createdAt  DateTime @default(now())
+  metadata      Json?
+  correlationId String?
+  createdAt     DateTime @default(now())
 
   @@index([entityId])
+  @@index([correlationId])
   @@index([createdAt])
 }
 
@@ -435,4 +446,44 @@ model AppSetting {
   key       String   @id
   value     Json
   updatedAt DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Reliability: transactional outbox + dead letters
+// ---------------------------------------------------------------------------
+
+/// Domain events written in the SAME transaction as the state change that causes them; the outbox relay
+/// (src/core/outbox/relay.ts) publishes PENDING rows to the EventBus and marks them PUBLISHED (or FAILED).
+model OutboxEvent {
+  id             String       @id @default(cuid())
+  event          String
+  payload        Json
+  /// '{event}:{key}' - one row per logical event
+  idempotencyKey String       @unique
+  correlationId  String?
+  status         OutboxStatus @default(PENDING)
+  attempts       Int          @default(0)
+  availableAt    DateTime     @default(now())
+  publishedAt    DateTime?
+  lastError      String?
+  createdAt      DateTime     @default(now())
+
+  @@index([status, availableAt])
+  @@index([correlationId])
+}
+
+/// Queue jobs (incl. event deliveries) that exhausted every attempt.
+model DeadLetter {
+  id            String   @id @default(cuid())
+  queue         String
+  jobId         String
+  name          String
+  payload       Json?
+  error         String
+  attempts      Int
+  correlationId String?
+  createdAt     DateTime @default(now())
+
+  @@index([queue, createdAt])
+  @@index([correlationId])
 }

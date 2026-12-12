@@ -11,6 +11,9 @@ import { ConflictError, NotFoundError, StateMachine } from '@platform/shared';
 import {
   EVENTS,
   MATCH_TRANSITIONS,
+  Outbox,
+  outboxMessage,
+  transitionMatch,
   type FeatureContext,
   type InterviewMessage,
   type InterviewSession,
@@ -33,7 +36,7 @@ import {
   type TurnIntent,
   type TurnRecord,
 } from '../domain/types';
-import type { InterviewRepository } from '../repository/interview-repository';
+import type { InterviewRepository, SessionPatch } from '../repository/interview-repository';
 
 const matchMachine = StateMachine.fromTable<MatchState>('match', MATCH_TRANSITIONS);
 const ACTOR = 'LiveInterviewAgent';
@@ -121,7 +124,7 @@ export class InterviewService {
   constructor(
     private readonly repo: InterviewRepository,
     private readonly agent: LiveInterviewAgent,
-    private readonly ctx: Pick<FeatureContext, 'eventBus' | 'audit' | 'clock'>,
+    private readonly ctx: Pick<FeatureContext, 'eventBus' | 'audit' | 'clock' | 'mode' | 'db' | 'memory'>,
   ) {}
 
   private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -215,8 +218,20 @@ export class InterviewService {
       const plan: InterviewPlan = { ...started.plan, maxTurns: session.maxTurns };
       const opening = started.opening;
 
-      const moved = await this.repo.transitionMatch(match.id, 'SLOT_SELECTED', 'INTERVIEW_IN_PROGRESS');
-      if (!moved) throw new ConflictError('Match state changed concurrently; reload the interview');
+      const moved = await transitionMatch(this.ctx, {
+        feature: 'interview',
+        matchId: match.id,
+        from: 'SLOT_SELECTED',
+        to: 'INTERVIEW_IN_PROGRESS',
+        audit: {
+          actor: ACTOR,
+          action: 'INTERVIEW_STARTED',
+          before: { state: 'SLOT_SELECTED' },
+          after: { state: 'INTERVIEW_IN_PROGRESS' },
+          metadata: { sessionId: session.id, maxTurns: plan.maxTurns, topics: plan.topics.map((t) => t.id) },
+        },
+      });
+      if (!moved.ok) throw new ConflictError('Match state changed concurrently; reload the interview');
       const now = this.ctx.clock();
       const signals: SessionSignals = { integrityFlags: [], turnLog: [] };
       const updated = await this.repo.updateSession(
@@ -233,15 +248,6 @@ export class InterviewService {
         turn: 1,
         content: rendered.text,
         metadata: { intent: 'OPEN', topicId: topic?.id ?? null, kind: topic?.kind ?? null, skill: topic?.skill ?? null, difficulty: opening.decision.difficulty, reason: opening.decision.reason },
-      });
-      await this.ctx.audit.log({
-        actor: ACTOR,
-        action: 'INTERVIEW_STARTED',
-        entityType: 'JobMatch',
-        entityId: match.id,
-        before: { state: 'SLOT_SELECTED' },
-        after: { state: 'INTERVIEW_IN_PROGRESS' },
-        metadata: { sessionId: session.id, maxTurns: plan.maxTurns, topics: plan.topics.map((t) => t.id) },
       });
       return { sessionId: session.id, reply: rendered.text, done: false, turn: 1, maxTurns: plan.maxTurns };
     });
@@ -322,48 +328,52 @@ export class InterviewService {
         return { sessionId: session.id, reply: rendered.text, done: false, turn: replyTurn, maxTurns: plan.maxTurns };
       }
 
-      const completed = await this.repo.updateSession(
-        session.id,
-        {
-          status: 'COMPLETED',
-          completedAt: this.ctx.clock(),
-          signals: signals as unknown as InterviewSession['signals'],
-          caliberScore: score.caliberScore,
-          scoreBreakdown: score.breakdown as unknown as InterviewSession['scoreBreakdown'],
-          strengths: score.strengths,
-          redFlags: score.redFlags,
-          evidence: score.evidence as unknown as InterviewSession['evidence'],
-          summary: score.summary,
+      const completion: SessionPatch = {
+        status: 'COMPLETED',
+        completedAt: this.ctx.clock(),
+        signals: signals as unknown as InterviewSession['signals'],
+        caliberScore: score.caliberScore,
+        scoreBreakdown: score.breakdown as unknown as InterviewSession['scoreBreakdown'],
+        strengths: score.strengths,
+        redFlags: score.redFlags,
+        evidence: score.evidence as unknown as InterviewSession['evidence'],
+        summary: score.summary,
+      };
+      const expect = { status: 'IN_PROGRESS' as const, currentTurn: turn };
+      const scoredEvent = outboxMessage(EVENTS.INTERVIEW_SCORED, { matchId: match.id, sessionId: session.id }, `interview-scored:${session.id}`);
+      const auditMeta = { sessionId: session.id, turns: turn, breakdown: score.breakdown, integrityFlags: score.integrityFlags.length };
+      // Session score + JobMatch SCORED + audit + INTERVIEW_SCORED outbox row commit in ONE transaction, so
+      // client-feedback can never see the event before the match is SCORED, and a crash cannot lose the event.
+      const scored = await transitionMatch(this.ctx, {
+        feature: 'interview',
+        matchId: match.id,
+        from: 'INTERVIEW_IN_PROGRESS',
+        to: 'SCORED',
+        also: this.repo.sessionWrites(session.id, completion, expect),
+        audit: {
+          actor: ACTOR,
+          action: 'INTERVIEW_SCORED',
+          before: { state: 'INTERVIEW_IN_PROGRESS' },
+          after: { state: 'SCORED', caliberScore: score.caliberScore },
+          metadata: auditMeta,
         },
-        { status: 'IN_PROGRESS', currentTurn: turn },
-      );
-      if (!completed) throw new ConflictError('Interview was completed concurrently');
-
-      const moved = await this.repo.transitionMatch(match.id, 'INTERVIEW_IN_PROGRESS', 'SCORED');
-      await this.ctx.audit.log({
-        actor: ACTOR,
-        action: 'INTERVIEW_SCORED',
-        entityType: 'JobMatch',
-        entityId: match.id,
-        before: { state: 'INTERVIEW_IN_PROGRESS' },
-        after: { state: moved ? 'SCORED' : match.state, caliberScore: score.caliberScore },
-        metadata: {
-          sessionId: session.id,
-          turns: turn,
-          breakdown: score.breakdown,
-          integrityFlags: score.integrityFlags.length,
-          ...(moved ? {} : { warning: `match was not INTERVIEW_IN_PROGRESS; state transition skipped` }),
-        },
+        events: [scoredEvent],
       });
-      // Ordering contract (client-feedback burns its report:{matchId} key if the match is not SCORED yet):
-      // session score persisted -> JobMatch SCORED -> only then publish INTERVIEW_SCORED.
-      const scoredMatch = moved ? true : (await this.repo.findMatch(match.id))?.state === 'SCORED';
-      if (scoredMatch) {
-        await this.ctx.eventBus.publish(
-          EVENTS.INTERVIEW_SCORED,
-          { matchId: match.id, sessionId: session.id },
-          { idempotencyKey: `interview-scored:${session.id}` },
-        );
+      if (!scored.ok) {
+        // The match left INTERVIEW_IN_PROGRESS (e.g. moved on by someone else): still record the interview.
+        const completed = await this.repo.updateSession(session.id, completion, expect);
+        if (!completed) throw new ConflictError('Interview was completed concurrently');
+        const state = scored.match?.state ?? match.state;
+        await this.ctx.audit.log({
+          actor: ACTOR,
+          action: 'INTERVIEW_SCORED',
+          entityType: 'JobMatch',
+          entityId: match.id,
+          before: { state: 'INTERVIEW_IN_PROGRESS' },
+          after: { state, caliberScore: score.caliberScore },
+          metadata: { ...auditMeta, warning: `match was not INTERVIEW_IN_PROGRESS; state transition skipped` },
+        });
+        if (state === 'SCORED') await Outbox.write(this.ctx, [scoredEvent]);
       }
       return { sessionId: session.id, reply: rendered.text, done: true, turn, maxTurns: plan.maxTurns };
     });

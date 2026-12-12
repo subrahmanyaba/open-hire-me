@@ -6,6 +6,7 @@ import { ConflictError, errorMessage, NotFoundError } from '@platform/shared';
 import {
   EVENTS,
   IDEMPOTENCY,
+  outboxMessage,
   QUEUES,
   type FeatureContext,
   type SourcingBatch,
@@ -149,16 +150,27 @@ export class SourcingService {
         ordered.map((j) => j.id).filter((id) => !stats.errors.some((e) => e.jobId === id)),
         now,
       );
-      const done = await this.repo.updateBatch(batchId, {
-        status: 'COMPLETED',
-        jobsProcessed: processed,
-        candidatesFound: found,
-        candidatesNew: created,
-        candidatesDuplicate: duplicates,
-        stats,
-        completedAt: now,
-        error: stats.errors.length ? `${stats.errors.length} job(s) failed` : null,
-      });
+      const done = await this.repo.updateBatch(
+        batchId,
+        {
+          status: 'COMPLETED',
+          jobsProcessed: processed,
+          candidatesFound: found,
+          candidatesNew: created,
+          candidatesDuplicate: duplicates,
+          stats,
+          completedAt: now,
+          error: stats.errors.length ? `${stats.errors.length} job(s) failed` : null,
+        },
+        // COMPLETED + SOURCING_BATCH_COMPLETED commit together (outbox).
+        [
+          outboxMessage(
+            EVENTS.SOURCING_BATCH_COMPLETED,
+            { batchId, jobIds: batch.jobIds, sourcedCandidateIds: stats.sourcedCandidateIds },
+            batchId,
+          ),
+        ],
+      );
       await this.ctx.audit.log({
         actor: 'ScreeningSourcingAgent',
         action: 'SOURCING_BATCH_COMPLETED',
@@ -166,11 +178,6 @@ export class SourcingService {
         entityId: batchId,
         after: { jobsProcessed: processed, candidatesFound: found, candidatesNew: created, candidatesDuplicate: duplicates },
       });
-      await this.ctx.eventBus.publish(
-        EVENTS.SOURCING_BATCH_COMPLETED,
-        { batchId, jobIds: batch.jobIds, sourcedCandidateIds: stats.sourcedCandidateIds },
-        { idempotencyKey: batchId },
-      );
       return done;
     } catch (err) {
       await this.repo.updateBatch(batchId, { status: 'FAILED', error: errorMessage(err), completedAt: this.ctx.clock() });

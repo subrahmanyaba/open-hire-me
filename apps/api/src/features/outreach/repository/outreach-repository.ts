@@ -1,15 +1,16 @@
 import { createId } from '@platform/shared';
-import type {
-  InterviewSlot,
-  Job,
-  JobMatch,
-  MatchState,
-  MemoryStore,
-  MessageDirection,
-  OutreachMessage,
-  OutreachThread,
-  ReplyIntent,
-  SourcedCandidate,
+import {
+  Outbox,
+  type InterviewSlot,
+  type Job,
+  type JobMatch,
+  type MemoryStore,
+  type OutboxMessage,
+  type MessageDirection,
+  type OutreachMessage,
+  type OutreachThread,
+  type ReplyIntent,
+  type SourcedCandidate,
 } from '../../../core/contracts';
 
 export interface NewThread {
@@ -34,6 +35,10 @@ export interface NewMessage {
   metadata?: Record<string, unknown> | null;
 }
 
+export interface AddMessageOptions {
+  events?: (message: OutreachMessage) => OutboxMessage[];
+}
+
 export type ThreadPatch = Partial<Pick<OutreachThread, 'status' | 'scheduleToken' | 'scheduleTokenExpiresAt' | 'lastMessageAt' | 'subject'>>;
 export type MessagePatch = Partial<Pick<OutreachMessage, 'intent' | 'intentConfidence'>> & { metadata?: Record<string, unknown> | null };
 
@@ -42,8 +47,7 @@ export interface OutreachRepository {
   getMatch(id: string): Promise<JobMatch | null>;
   getJob(id: string): Promise<Job | null>;
   getCandidate(id: string): Promise<SourcedCandidate | null>;
-  /** Compare-and-set state transition. Returns false when the match was not in `from`. */
-  transitionMatch(id: string, from: MatchState, to: MatchState): Promise<boolean>;
+  // (JobMatch state changes go through core `transitionMatch` - audit + outbox in the same transaction.)
 
   getThread(id: string): Promise<OutreachThread | null>;
   findThreadByMatch(matchId: string): Promise<OutreachThread | null>;
@@ -53,8 +57,11 @@ export interface OutreachRepository {
   updateThread(id: string, patch: ThreadPatch): Promise<OutreachThread>;
   listThreads(): Promise<OutreachThread[]>;
 
-  /** Inserts a message; when `idempotencyKey` already exists, returns the existing row with created=false. */
-  addMessage(data: NewMessage): Promise<{ message: OutreachMessage; created: boolean }>;
+  /**
+   * Inserts a message; when `idempotencyKey` already exists, returns the existing row with created=false.
+   * `events` (built from the new row) are written to the outbox in the same transaction as the insert.
+   */
+  addMessage(data: NewMessage, opts?: AddMessageOptions): Promise<{ message: OutreachMessage; created: boolean }>;
   getMessage(id: string): Promise<OutreachMessage | null>;
   updateMessage(id: string, patch: MessagePatch): Promise<OutreachMessage>;
   listMessages(threadId: string): Promise<OutreachMessage[]>;
@@ -88,16 +95,6 @@ export class InMemoryOutreachRepository implements OutreachRepository {
   }
   async getCandidate(id: string) {
     return this.m.SourcedCandidate.find((r) => r.id === id) ?? null;
-  }
-
-  async transitionMatch(id: string, from: MatchState, to: MatchState) {
-    const row = this.m.JobMatch.find((r) => r.id === id);
-    if (!row || row.state !== from) return false;
-    const now = this.clock();
-    row.state = to;
-    row.stateChangedAt = now;
-    row.updatedAt = now;
-    return true;
   }
 
   async getThread(id: string) {
@@ -137,7 +134,7 @@ export class InMemoryOutreachRepository implements OutreachRepository {
     return [...this.m.OutreachThread].sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime());
   }
 
-  async addMessage(data: NewMessage) {
+  async addMessage(data: NewMessage, opts: AddMessageOptions = {}) {
     if (data.idempotencyKey) {
       const existing = this.m.OutreachMessage.find((x) => x.idempotencyKey === data.idempotencyKey);
       if (existing) return { message: existing, created: false };
@@ -159,7 +156,9 @@ export class InMemoryOutreachRepository implements OutreachRepository {
       metadata: (data.metadata ?? null) as OutreachMessage['metadata'],
       createdAt,
     };
+    // Synchronous insert + outbox enqueue => atomic in-process.
     this.m.OutreachMessage.push(row);
+    if (opts.events) void Outbox.enqueueMany(this.m, opts.events(row), { now: this.clock() });
     return { message: row, created: true };
   }
 

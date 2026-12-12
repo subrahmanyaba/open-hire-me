@@ -1,13 +1,15 @@
 import cors from '@fastify/cors';
-import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import Fastify, { LogController, type FastifyError, type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
-import { formatZodIssues } from '@platform/shared';
+import { createId, formatZodIssues, runWithCorrelation, sanitizeCorrelationId } from '@platform/shared';
 import { createFeatureModules } from './container';
 import type { FeatureContext, FeatureModule } from './contracts';
+import type { CoreLogger } from './logger';
 import { registerObservabilityRoutes } from './observability/routes';
 
 export interface BuildServerOptions {
   features?: FeatureModule[];
+  /** true = Fastify's pino logger at LOG_LEVEL (default info); false = silent. */
   logger?: boolean;
 }
 
@@ -33,10 +35,30 @@ function asAppError(err: unknown): { code: string; statusCode: number; message: 
  * Fastify app with CORS, uniform `{ error: { code, message } }` errors, observability routes and every
  * feature module mounted under `/api`. Does not listen and does not start workers.
  */
+export const CORRELATION_HEADER = 'x-correlation-id';
+
+/** Container extras buildServer() understands (duck-typed so any FeatureContext still works). */
+type MaybeContainer = FeatureContext & { log?: CoreLogger; useLogger?: (l: CoreLogger) => void };
+
 export async function buildServer(ctx: FeatureContext, options: BuildServerOptions = {}): Promise<FastifyInstance> {
+  const container = ctx as MaybeContainer;
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: options.logger ? { level: process.env.LOG_LEVEL || 'info' } : false,
     ajv: { customOptions: { coerceTypes: 'array', removeAdditional: false } },
+    // Correlation id = Fastify request id: taken from `x-correlation-id` when it is header-safe, else generated.
+    // Every req.log child logger carries it as `correlationId`.
+    requestIdHeader: false,
+    logController: new LogController({ requestIdLogLabel: 'correlationId' }),
+    genReqId: (req) => sanitizeCorrelationId(req.headers[CORRELATION_HEADER]) ?? createId('corr'),
+  });
+  // Core components (relay, queues, event bus) log through Fastify's pino logger from now on.
+  if (options.logger) container.useLogger?.(app.log as unknown as CoreLogger);
+
+  // Run the rest of the request inside the correlation id (AsyncLocalStorage): agent runs, audit rows,
+  // outbox rows and queue jobs created by this request all carry it.
+  app.addHook('onRequest', (req, reply, done) => {
+    void reply.header(CORRELATION_HEADER, req.id);
+    runWithCorrelation(req.id, done);
   });
 
   // Accept empty JSON bodies (e.g. POST /interview/:token/start sent with content-type json).
@@ -57,6 +79,7 @@ export async function buildServer(ctx: FeatureContext, options: BuildServerOptio
   await app.register(cors, {
     origin: ctx.config.corsOrigins.includes('*') ? true : ctx.config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposedHeaders: [CORRELATION_HEADER],
     credentials: true,
   });
 
@@ -82,8 +105,8 @@ export async function buildServer(ctx: FeatureContext, options: BuildServerOptio
     if (status < 500) {
       return reply.status(status).send(errorBody(fe.code && /^[A-Z_]+$/.test(fe.code) ? fe.code : 'BAD_REQUEST', fe.message));
     }
-    req.log.error(err);
-    if (ctx.config.nodeEnv !== 'production') console.error('[api] unhandled error', err);
+    const log: CoreLogger | undefined = options.logger ? (req.log as unknown as CoreLogger) : container.log?.child({ correlationId: req.id });
+    log?.error({ err }, 'unhandled error');
     return reply.status(500).send(errorBody('INTERNAL_ERROR', ctx.config.nodeEnv === 'production' ? 'Internal error' : fe.message));
   });
 

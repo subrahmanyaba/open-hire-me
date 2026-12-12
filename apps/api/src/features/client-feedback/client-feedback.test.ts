@@ -76,7 +76,7 @@ function seed(m: MemoryStore, opts: { matchState?: JobMatch['state']; caliber?: 
     fairnessNotes: null,
     redactedProfile: null,
     gaps: ['Kubernetes'],
-    approvedBy: 'rec@agency.com',
+    approvedBy: 'rec@agency.test',
     approvedAt: NOW,
     approvalNote: null,
     rejectedBy: null,
@@ -124,13 +124,14 @@ function seed(m: MemoryStore, opts: { matchState?: JobMatch['state']; caliber?: 
   m.InterviewMessage.push(...messages);
   m.AuditLog.push({
     id: 'aud_hitl1',
-    actor: 'rec@agency.com',
+    actor: 'rec@agency.test',
     action: 'MATCH_APPROVED',
     entityType: 'JobMatch',
     entityId: 'match_1',
     before: { state: 'PENDING_HITL_APPROVAL' },
     after: { state: 'PENDING_HITL_APPROVAL' },
     metadata: null,
+    correlationId: null,
     createdAt: new Date('2026-12-10T09:00:00.000Z'),
   });
 }
@@ -273,9 +274,9 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
     const bad = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: {} });
     expect(bad.statusCode).toBe(400);
 
-    const res = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: { recruiter: 'rec@agency.com' } });
+    const res = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: { recruiter: 'rec@agency.test' } });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ status: 'DELIVERED', signedOffBy: 'rec@agency.com' });
+    expect(res.json()).toMatchObject({ status: 'DELIVERED', signedOffBy: 'rec@agency.test' });
     await a.ctx.settle();
     expect(match(a).state).toBe('CLIENT_NOTIFIED');
     expect(delivered).toEqual([{ matchId: 'match_1', reportId: res.json().id }]);
@@ -283,7 +284,7 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
       expect.arrayContaining(['CLIENT_REPORT_SIGNED_OFF', 'CLIENT_REPORT_DELIVERED', 'MATCH_STATE_CHANGED']),
     );
 
-    const again = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: { recruiter: 'rec@agency.com' } });
+    const again = await a.app.inject({ method: 'POST', url: '/api/reports/match_1/signoff', payload: { recruiter: 'rec@agency.test' } });
     expect(again.statusCode).toBe(409);
 
     const detail = await a.app.inject({ method: 'GET', url: `/api/reports/${res.json().id}` });
@@ -317,9 +318,9 @@ describe('client-feedback: HITL Gate 2, delivery and decisions', () => {
     const invalid = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, payload: { decision: 'MAYBE' } });
     expect(invalid.statusCode).toBe(400);
 
-    const res = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, payload: { decision: 'HIRED', decidedBy: 'client@acme.com' } });
+    const res = await a.app.inject({ method: 'POST', url: `/api/reports/${reportId}/decision`, payload: { decision: 'HIRED', decidedBy: 'client@acme.test' } });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ decision: 'HIRED', decidedBy: 'client@acme.com' });
+    expect(res.json()).toMatchObject({ decision: 'HIRED', decidedBy: 'client@acme.test' });
     expect(match(a).state).toBe('HIRED');
     expect(a.ctx.memory.AuditLog.some((l) => l.action === 'CLIENT_HIRING_DECISION')).toBe(true);
 

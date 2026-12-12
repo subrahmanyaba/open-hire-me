@@ -18,7 +18,9 @@ export function registerClientFeedbackWorkers(ctx: FeatureContext, service: Clie
   ctx.eventBus.subscribe(
     EVENTS.INTERVIEW_SCORED,
     async ({ matchId, sessionId }) => {
-      await queue.add(GENERATE_REPORT_JOB, { matchId, sessionId }, { jobId: IDEMPOTENCY.report(matchId), attempts: 2 });
+      // Default attempts (5) + exponential backoff: a NotReadyError (match not SCORED yet) is retried, and a
+      // dead-lettered key can be re-enqueued by a later INTERVIEW_SCORED.
+      await queue.add(GENERATE_REPORT_JOB, { matchId, sessionId }, { jobId: IDEMPOTENCY.report(matchId) });
     },
     { name: 'client-feedback:enqueue-report' },
   );

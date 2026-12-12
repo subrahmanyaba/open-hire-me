@@ -1,4 +1,4 @@
-import type { Job, JobState } from '../../../core/contracts';
+import type { Job, JobState, OutboxMessage } from '../../../core/contracts';
 import type { JobDecomposition } from '../domain/decomposition';
 
 export interface NewJob {
@@ -21,6 +21,8 @@ export interface SaveDecompositionInput {
 
 export interface StateChangeExtras {
   onboardedAt?: Date;
+  /** Outbox events committed in the same transaction as the state change (e.g. JOB_ONBOARDED). */
+  events?: OutboxMessage[];
 }
 
 /** Scoped data access for the onboarding feature (it owns Job creation and every Job state transition). */

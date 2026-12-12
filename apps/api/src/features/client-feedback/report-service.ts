@@ -2,12 +2,14 @@
  * client-feedback application service: report generation (Agent 6), HITL Gate 2 sign-off, delivery to
  * the Client Portal outbox, hiring decisions and the per-match audit trail.
  */
-import { ConflictError, NotFoundError, PIIRedactor, createId } from '@platform/shared';
+import { ConflictError, NotFoundError, NotReadyError, PIIRedactor, createId } from '@platform/shared';
 import {
   EVENTS,
   MatchState,
+  outboxMessage,
   SETTINGS,
   ClientReportStatus,
+  transitionMatch,
   type AgentRun,
   type AuditLog,
   type ClientReport,
@@ -45,6 +47,8 @@ import {
 import type { ClientFeedbackRepository } from './repository/client-feedback-repository';
 
 const SYSTEM_ACTOR = 'system:client-feedback';
+/** Match states from which a report can never be generated (skip instead of retrying). */
+const REPORT_NEVER_STATES = new Set<string>([MatchState.CLIENT_NOTIFIED, MatchState.HIRED, MatchState.REJECTED]);
 const redactor = new PIIRedactor();
 
 export interface ReportListItem {
@@ -74,7 +78,7 @@ export class ClientFeedbackService {
 
   constructor(
     private readonly repo: ClientFeedbackRepository,
-    private readonly ctx: Pick<FeatureContext, 'llm' | 'agentRuns' | 'clock' | 'audit' | 'eventBus' | 'config'>,
+    private readonly ctx: Pick<FeatureContext, 'llm' | 'agentRuns' | 'clock' | 'audit' | 'eventBus' | 'config' | 'mode' | 'db' | 'memory'>,
   ) {
     this.agent = new ClientFeedbackAgent({ llm: ctx.llm, agentRuns: ctx.agentRuns, clock: ctx.clock });
   }
@@ -110,13 +114,22 @@ export class ClientFeedbackService {
 
   async generateReport(payload: { matchId: string; sessionId?: string }): Promise<ClientReport | null> {
     const existing = await this.repo.findReportByMatch(payload.matchId);
-    if (existing) return existing; // idempotent: one report per match
+    if (existing) {
+      // idempotent: one report per match. Resume an auto-delivery that crashed after the report was created.
+      if (existing.status === ClientReportStatus.DRAFT) {
+        const m = await this.repo.getMatch(existing.matchId);
+        if (m?.state === MatchState.SCORED) return this.deliver(existing, SYSTEM_ACTOR, { autoDelivered: true });
+      }
+      return existing;
+    }
 
     const match = await this.repo.getMatch(payload.matchId);
     if (!match) throw new NotFoundError('JobMatch', payload.matchId);
     if (match.state !== MatchState.SCORED) {
-      console.warn(`[client-feedback] skip report for match ${match.id}: state is ${match.state}, expected SCORED`);
-      return null;
+      // Terminal / already-past states can never produce a report; anything earlier is "not yet": throw so the
+      // queue retries with backoff instead of completing the job and burning `report:{matchId}`.
+      if (REPORT_NEVER_STATES.has(match.state)) return null;
+      throw new NotReadyError(`JobMatch '${match.id}' is ${match.state}; a client report needs SCORED`, { state: match.state });
     }
     const session =
       (payload.sessionId ? await this.repo.getSession(payload.sessionId) : null) ??
@@ -266,12 +279,28 @@ export class ClientFeedbackService {
     matchMachine.assert(match.state, MatchState.CLIENT_NOTIFIED);
 
     const deliveredAt = this.ctx.clock();
-    await this.repo.transitionMatch(match.id, match.state, MatchState.CLIENT_NOTIFIED);
-    const delivered = await this.repo.updateReport(report.id, report.status, {
-      status: ClientReportStatus.DELIVERED,
-      deliveredAt,
-      ...(opts.signedOffBy ? { signedOffBy: opts.signedOffBy, signedOffAt: opts.signedOffAt ?? deliveredAt } : {}),
+    // Match CLIENT_NOTIFIED + report DELIVERED + audit + CLIENT_REPORT_DELIVERED outbox row: one transaction.
+    const moved = await transitionMatch(this.ctx, {
+      feature: 'client-feedback',
+      matchId: match.id,
+      from: match.state,
+      to: MatchState.CLIENT_NOTIFIED,
+      also: this.repo.reportWrites(report.id, report.status, {
+        status: ClientReportStatus.DELIVERED,
+        deliveredAt,
+        ...(opts.signedOffBy ? { signedOffBy: opts.signedOffBy, signedOffAt: opts.signedOffAt ?? deliveredAt } : {}),
+      }),
+      audit: {
+        actor,
+        action: 'MATCH_STATE_CHANGED',
+        before: { state: match.state },
+        after: { state: MatchState.CLIENT_NOTIFIED },
+        metadata: { reportId: report.id, reason: opts.autoDelivered ? 'gate2_disabled_auto_delivery' : 'gate2_signoff' },
+      },
+      events: [outboxMessage(EVENTS.CLIENT_REPORT_DELIVERED, { matchId: match.id, reportId: report.id }, `report-delivered:${report.id}`)],
     });
+    if (!moved.ok) throw new ConflictError(`JobMatch '${match.id}' is no longer ${match.state}`);
+    const delivered = (await this.repo.findReportById(report.id)) ?? report;
 
     await this.ctx.audit.log({
       actor,
@@ -282,20 +311,6 @@ export class ClientFeedbackService {
       after: { status: ClientReportStatus.DELIVERED, deliveredAt: deliveredAt.toISOString(), deliveryChannel: DELIVERY_CHANNEL },
       metadata: { matchId: match.id, autoDelivered: !!opts.autoDelivered },
     });
-    await this.ctx.audit.log({
-      actor,
-      action: 'MATCH_STATE_CHANGED',
-      entityType: 'JobMatch',
-      entityId: match.id,
-      before: { state: match.state },
-      after: { state: MatchState.CLIENT_NOTIFIED },
-      metadata: { reportId: report.id, reason: opts.autoDelivered ? 'gate2_disabled_auto_delivery' : 'gate2_signoff' },
-    });
-    await this.ctx.eventBus.publish(
-      EVENTS.CLIENT_REPORT_DELIVERED,
-      { matchId: match.id, reportId: report.id },
-      { idempotencyKey: `report-delivered:${report.id}` },
-    );
     return delivered;
   }
 
@@ -317,12 +332,22 @@ export class ClientFeedbackService {
     const target = decision === 'HIRED' ? MatchState.HIRED : MatchState.REJECTED;
     matchMachine.assert(match.state, target);
 
-    await this.repo.transitionMatch(match.id, match.state, target);
-    const updated = await this.repo.updateReport(report.id, ClientReportStatus.DELIVERED, {
-      decision,
-      decidedBy,
-      decidedAt: this.ctx.clock(),
+    const moved = await transitionMatch(this.ctx, {
+      feature: 'client-feedback',
+      matchId: match.id,
+      from: match.state,
+      to: target,
+      also: this.repo.reportWrites(report.id, ClientReportStatus.DELIVERED, { decision, decidedBy, decidedAt: this.ctx.clock() }),
+      audit: {
+        actor: decidedBy,
+        action: 'MATCH_STATE_CHANGED',
+        before: { state: match.state },
+        after: { state: target },
+        metadata: { reportId: report.id, reason: 'client_decision' },
+      },
     });
+    if (!moved.ok) throw new ConflictError(`JobMatch '${match.id}' is no longer ${match.state}`);
+    const updated = (await this.repo.findReportById(report.id)) ?? report;
     await this.ctx.audit.log({
       actor: decidedBy,
       action: 'CLIENT_HIRING_DECISION',
@@ -331,15 +356,6 @@ export class ClientFeedbackService {
       before: { decision: null },
       after: { decision },
       metadata: { matchId: match.id, ...(note ? { note } : {}) },
-    });
-    await this.ctx.audit.log({
-      actor: decidedBy,
-      action: 'MATCH_STATE_CHANGED',
-      entityType: 'JobMatch',
-      entityId: match.id,
-      before: { state: match.state },
-      after: { state: target },
-      metadata: { reportId: report.id, reason: 'client_decision' },
     });
     return updated;
   }

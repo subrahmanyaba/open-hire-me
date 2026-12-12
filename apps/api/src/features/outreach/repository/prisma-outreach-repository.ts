@@ -1,6 +1,6 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
-import type { MatchState } from '../../../core/contracts';
-import type { MessagePatch, NewMessage, NewThread, OutreachRepository, ThreadPatch } from './outreach-repository';
+import { Outbox } from '../../../core/contracts';
+import type { AddMessageOptions, MessagePatch, NewMessage, NewThread, OutreachRepository, ThreadPatch } from './outreach-repository';
 
 const isUniqueViolation = (err: unknown) => err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 
@@ -21,11 +21,6 @@ export class PrismaOutreachRepository implements OutreachRepository {
   }
   getCandidate(id: string) {
     return this.db.sourcedCandidate.findUnique({ where: { id } });
-  }
-
-  async transitionMatch(id: string, from: MatchState, to: MatchState) {
-    const res = await this.db.jobMatch.updateMany({ where: { id, state: from }, data: { state: to, stateChangedAt: this.clock() } });
-    return res.count === 1;
   }
 
   getThread(id: string) {
@@ -55,24 +50,29 @@ export class PrismaOutreachRepository implements OutreachRepository {
     return this.db.outreachThread.findMany({ orderBy: { lastMessageAt: 'desc' } });
   }
 
-  async addMessage(data: NewMessage) {
+  async addMessage(data: NewMessage, opts: AddMessageOptions = {}) {
     if (data.idempotencyKey) {
       const existing = await this.db.outreachMessage.findUnique({ where: { idempotencyKey: data.idempotencyKey } });
       if (existing) return { message: existing, created: false };
     }
     try {
-      const message = await this.db.outreachMessage.create({
-        data: {
-          threadId: data.threadId,
-          direction: data.direction,
-          kind: data.kind,
-          subject: data.subject ?? null,
-          body: data.body,
-          intent: data.intent ?? null,
-          intentConfidence: data.intentConfidence ?? null,
-          idempotencyKey: data.idempotencyKey ?? null,
-          metadata: toJson(data.metadata ?? null),
-        },
+      const events = opts.events;
+      const message = await this.db.$transaction(async (tx) => {
+        const created = await tx.outreachMessage.create({
+          data: {
+            threadId: data.threadId,
+            direction: data.direction,
+            kind: data.kind,
+            subject: data.subject ?? null,
+            body: data.body,
+            intent: data.intent ?? null,
+            intentConfidence: data.intentConfidence ?? null,
+            idempotencyKey: data.idempotencyKey ?? null,
+            metadata: toJson(data.metadata ?? null),
+          },
+        });
+        if (events) await Outbox.enqueueMany(tx, events(created), { now: this.clock() });
+        return created;
       });
       return { message, created: true };
     } catch (err) {

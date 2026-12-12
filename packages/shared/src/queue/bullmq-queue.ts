@@ -1,15 +1,18 @@
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import { Redis } from 'ioredis';
-import type {
-  AddOptions,
-  AddResult,
-  ProcessOptions,
-  QueueCounts,
-  QueueErrorHandler,
-  QueueFactory,
-  QueueHandler,
-  QueuePrimitive,
-  RepeatOptions,
+import { currentCorrelationId, runWithCorrelation } from '../correlation';
+import {
+  DEFAULT_BACKOFF,
+  DEFAULT_JOB_ATTEMPTS,
+  type AddOptions,
+  type AddResult,
+  type ProcessOptions,
+  type QueueCounts,
+  type QueueErrorHandler,
+  type QueueFactory,
+  type QueueHandler,
+  type QueuePrimitive,
+  type RepeatOptions,
 } from './types';
 
 export interface BullMQQueueOptions {
@@ -24,6 +27,22 @@ export interface BullMQQueueOptions {
  */
 export function toBullJobId(jobId: string): string {
   return jobId.replace(/:/g, '__');
+}
+
+/** Job data as stored in Redis: the caller's payload plus transport metadata (correlation id). */
+interface WrappedData<T> {
+  __wrapped: 1;
+  data: T;
+  correlationId: string | null;
+}
+
+function unwrap<T>(raw: unknown): { data: T; correlationId: string | null } {
+  if (raw && typeof raw === 'object' && (raw as WrappedData<T>).__wrapped === 1) {
+    const w = raw as WrappedData<T>;
+    return { data: w.data, correlationId: w.correlationId ?? null };
+  }
+  // Repeatable (scheduler) jobs and jobs enqueued before wrapping existed.
+  return { data: raw as T, correlationId: null };
 }
 
 export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
@@ -45,7 +64,8 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
       connection: this.connection as unknown as ConnectionOptions,
       prefix: this.prefix,
       defaultJobOptions: {
-        // Keep completed/failed job ids so jobId dedupe holds across re-runs.
+        // Keep completed job ids so jobId dedupe holds across re-runs. Failed jobs are kept for inspection, but
+        // add() replaces a failed job with the same id, so a dead-lettered key can always be re-enqueued.
         removeOnComplete: { age: 7 * 24 * 3600, count: 50_000 },
         removeOnFail: { age: 14 * 24 * 3600 },
       },
@@ -56,13 +76,23 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
     const jobId = options.jobId !== undefined ? toBullJobId(options.jobId) : undefined;
     if (jobId) {
       const existing = await this.queue.getJob(jobId);
-      if (existing) return { id: options.jobId!, deduped: true };
+      if (existing) {
+        const state = await existing.getState();
+        if (state !== 'failed') return { id: options.jobId!, deduped: true };
+        await existing.remove(); // permanently failed (dead-lettered): allow a fresh run under the same key
+      }
     }
-    const job = await this.queue.add(name, data, {
+    const backoff = options.backoff === undefined ? DEFAULT_BACKOFF : options.backoff;
+    const wrapped: WrappedData<T> = {
+      __wrapped: 1,
+      data,
+      correlationId: options.correlationId !== undefined ? options.correlationId : currentCorrelationId(),
+    };
+    const job = await this.queue.add(name, wrapped, {
       jobId,
       delay: options.delayMs,
-      attempts: options.attempts ?? 1,
-      backoff: options.attempts && options.attempts > 1 ? { type: 'exponential', delay: 1000 } : undefined,
+      attempts: options.attempts ?? DEFAULT_JOB_ATTEMPTS,
+      backoff: backoff ? { type: backoff.type, delay: backoff.delayMs } : undefined,
     });
     return { id: options.jobId ?? String(job.id), deduped: false };
   }
@@ -84,8 +114,12 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
     if (this.worker) throw new Error(`Queue '${this.name}' already has a processor`);
     this.worker = new Worker(
       this.name,
-      async (job) =>
-        handler({ id: String(job.id), name: job.name, data: job.data as T, attemptsMade: job.attemptsMade }),
+      async (job) => {
+        const { data, correlationId } = unwrap<T>(job.data);
+        return runWithCorrelation(correlationId, () =>
+          handler({ id: String(job.id), name: job.name, data, attemptsMade: job.attemptsMade, correlationId }),
+        );
+      },
       {
         // Workers need their own blocking connection.
         connection: this.connection.duplicate({ maxRetriesPerRequest: null }) as unknown as ConnectionOptions,
@@ -96,6 +130,7 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
     this.worker.on('failed', (job, error) => {
       if (!job) return;
       const attempts = job.opts.attempts ?? 1;
+      const { data, correlationId } = unwrap<T>(job.data);
       this.onError?.({
         queue: this.name,
         jobId: String(job.id),
@@ -103,6 +138,8 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
         error,
         attemptsMade: job.attemptsMade,
         final: job.attemptsMade >= attempts,
+        data,
+        correlationId,
       });
     });
   }
@@ -136,6 +173,8 @@ export class BullMQQueue<T = unknown> implements QueuePrimitive<T> {
 
 export interface BullMQQueueFactory extends QueueFactory {
   closeAll(): Promise<void>;
+  /** Round-trips a PING to Redis (readiness probes). Rejects when Redis is unreachable. */
+  ping(): Promise<void>;
 }
 
 export function createBullMQQueueFactory(options: {
@@ -156,6 +195,9 @@ export function createBullMQQueueFactory(options: {
   factory.closeAll = async () => {
     await Promise.all([...queues.values()].map((q) => q.close()));
     connection.disconnect();
+  };
+  factory.ping = async () => {
+    await connection.ping();
   };
   return factory;
 }

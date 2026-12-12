@@ -5,7 +5,9 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { createId, toPgVector } from '@platform/shared';
 import {
+  Outbox,
   SETTINGS,
+  type OutboxMessage,
   type Job,
   type MemoryStore,
   type SourcedCandidate,
@@ -65,7 +67,8 @@ export interface SourcingRepository {
   markJobsSourced(ids: string[], at: Date): Promise<void>;
 
   createBatch(input: NewBatch): Promise<SourcingBatch>;
-  updateBatch(id: string, patch: BatchPatch): Promise<SourcingBatch>;
+  /** `events` are written to the outbox in the same transaction as the batch update. */
+  updateBatch(id: string, patch: BatchPatch, events?: OutboxMessage[]): Promise<SourcingBatch>;
   getBatch(id: string): Promise<SourcingBatch | null>;
   listBatches(limit: number): Promise<SourcingBatch[]>;
 
@@ -137,11 +140,12 @@ export class InMemorySourcingRepository implements SourcingRepository {
     return { ...row };
   }
 
-  async updateBatch(id: string, patch: BatchPatch): Promise<SourcingBatch> {
+  async updateBatch(id: string, patch: BatchPatch, events: OutboxMessage[] = []): Promise<SourcingBatch> {
     const row = this.m.SourcingBatch.find((b) => b.id === id);
     if (!row) throw new Error(`SourcingBatch ${id} not found`);
     const { stats, ...rest } = patch;
     Object.assign(row, rest, stats !== undefined ? { stats: json(stats) } : {}, { updatedAt: this.clock() });
+    if (events.length) void Outbox.enqueueMany(this.m, events, { now: this.clock() }); // same tick => atomic
     return { ...row };
   }
 
@@ -263,11 +267,14 @@ export class PrismaSourcingRepository implements SourcingRepository {
     return this.db.sourcingBatch.create({ data: { trigger: i.trigger, jobIds: i.jobIds, requestedBy: i.requestedBy, status: 'PENDING' } });
   }
 
-  updateBatch(id: string, patch: BatchPatch): Promise<SourcingBatch> {
+  updateBatch(id: string, patch: BatchPatch, events: OutboxMessage[] = []): Promise<SourcingBatch> {
     const { stats, ...rest } = patch;
-    return this.db.sourcingBatch.update({
-      where: { id },
-      data: { ...rest, ...(stats !== undefined ? { stats: input(stats) } : {}) },
+    const data = { ...rest, ...(stats !== undefined ? { stats: input(stats) } : {}) };
+    if (events.length === 0) return this.db.sourcingBatch.update({ where: { id }, data });
+    return this.db.$transaction(async (tx) => {
+      const batch = await tx.sourcingBatch.update({ where: { id }, data });
+      await Outbox.enqueueMany(tx, events);
+      return batch;
     });
   }
 

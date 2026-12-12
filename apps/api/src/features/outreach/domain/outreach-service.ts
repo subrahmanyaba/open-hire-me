@@ -8,7 +8,9 @@ import {
   EVENTS,
   IDEMPOTENCY,
   MatchState,
+  outboxMessage,
   QUEUES,
+  transitionMatch,
   type FeatureContext,
   type InterviewSlot,
   type OutreachMessage,
@@ -101,7 +103,11 @@ export class OutreachService {
 
   async sendInitialOutreach(matchId: string): Promise<{ status: 'sent' | 'skipped'; reason?: string; threadId?: string }> {
     const existing = await this.repo.findThreadByMatch(matchId);
-    if (existing) return { status: 'skipped', reason: 'already-sent', threadId: existing.id };
+    if (existing) {
+      // Retry after a crash between "email sent" and the state change: finish the transition, never re-send.
+      await this.completeInitialTransition(matchId, existing.id);
+      return { status: 'skipped', reason: 'already-sent', threadId: existing.id };
+    }
 
     const match = await this.repo.getMatch(matchId);
     if (!match) return { status: 'skipped', reason: 'match-not-found' };
@@ -144,17 +150,45 @@ export class OutreachService {
     });
     await this.repo.updateThread(thread.id, { lastMessageAt: message.createdAt });
 
-    const moved = await this.repo.transitionMatch(matchId, MatchState.PENDING_HITL_APPROVAL, MatchState.OUTREACH_SENT);
-    await this.ctx.audit.log({
-      actor: ACTOR,
-      action: 'OUTREACH_SENT',
-      entityType: 'JobMatch',
-      entityId: matchId,
-      before: { state: MatchState.PENDING_HITL_APPROVAL },
-      after: { state: moved ? MatchState.OUTREACH_SENT : match.state },
-      metadata: { threadId: thread.id, messageId: message.id, approvedBy: match.approvedBy, subject: email.subject },
-    });
+    await this.markOutreachSent(matchId, { threadId: thread.id, messageId: message.id, approvedBy: match.approvedBy, subject: email.subject });
     return { status: 'sent', threadId: thread.id };
+  }
+
+  /** PENDING_HITL_APPROVAL -> OUTREACH_SENT with its audit row, atomically. */
+  private async markOutreachSent(matchId: string, metadata: Record<string, unknown>): Promise<boolean> {
+    const res = await transitionMatch(this.ctx, {
+      feature: 'outreach',
+      matchId,
+      from: MatchState.PENDING_HITL_APPROVAL,
+      to: MatchState.OUTREACH_SENT,
+      audit: {
+        actor: ACTOR,
+        action: 'OUTREACH_SENT',
+        before: { state: MatchState.PENDING_HITL_APPROVAL },
+        after: { state: MatchState.OUTREACH_SENT },
+        metadata,
+      },
+    });
+    if (!res.ok) {
+      await this.ctx.audit.log({
+        actor: ACTOR,
+        action: 'OUTREACH_SENT',
+        entityType: 'JobMatch',
+        entityId: matchId,
+        before: { state: MatchState.PENDING_HITL_APPROVAL },
+        after: { state: res.match?.state ?? null },
+        metadata: { ...metadata, warning: 'match was not PENDING_HITL_APPROVAL; state transition skipped' },
+      });
+    }
+    return res.ok;
+  }
+
+  private async completeInitialTransition(matchId: string, threadId: string): Promise<void> {
+    const match = await this.repo.getMatch(matchId);
+    if (!match || match.state !== MatchState.PENDING_HITL_APPROVAL || !match.approvedBy) return;
+    const initial = (await this.repo.listMessages(threadId)).find((m) => m.kind === MessageKind.INITIAL_OUTREACH);
+    if (!initial) return;
+    await this.markOutreachSent(matchId, { threadId, messageId: initial.id, approvedBy: match.approvedBy, resumed: true });
   }
 
   // -------------------------------------------------------------------------
@@ -166,16 +200,19 @@ export class OutreachService {
     const thread = await this.repo.getThread(threadId);
     if (!thread) throw new NotFoundError('OutreachThread', threadId);
     if (thread.status === ThreadStatus.CLOSED) throw new ConflictError('This conversation has been closed');
-    const { message } = await this.repo.addMessage({
-      threadId,
-      direction: 'INBOUND',
-      kind: MessageKind.CANDIDATE_REPLY,
-      subject: `Re: ${thread.subject}`,
-      body,
-      metadata: meta,
-    });
+    // The inbound message and its CANDIDATE_REPLIED outbox row commit together.
+    const { message } = await this.repo.addMessage(
+      {
+        threadId,
+        direction: 'INBOUND',
+        kind: MessageKind.CANDIDATE_REPLY,
+        subject: `Re: ${thread.subject}`,
+        body,
+        metadata: meta,
+      },
+      { events: (m) => [outboxMessage(EVENTS.CANDIDATE_REPLIED, { threadId, messageId: m.id }, m.id)] },
+    );
     await this.repo.updateThread(threadId, { lastMessageAt: message.createdAt });
-    await this.ctx.eventBus.publish(EVENTS.CANDIDATE_REPLIED, { threadId, messageId: message.id }, { idempotencyKey: message.id });
     return message;
   }
 
@@ -191,62 +228,87 @@ export class OutreachService {
   async handleReply(threadId: string, messageId: string): Promise<{ intent: ReplyIntent | null; action: string }> {
     const [thread, inbound] = await Promise.all([this.repo.getThread(threadId), this.repo.getMessage(messageId)]);
     if (!thread || !inbound || inbound.direction !== 'INBOUND') return { intent: null, action: 'ignored' };
-    if (inbound.intent) return { intent: inbound.intent, action: 'already-classified' };
     const match = await this.repo.getMatch(thread.matchId);
     const loaded = await this.loadContext(thread.matchId);
     if (!match || !loaded) return { intent: null, action: 'context-missing' };
     const { job, candidate } = loaded;
     const scope = { jobId: job.id, candidateId: candidate.id, matchId: match.id };
 
-    const history = (await this.repo.listMessages(threadId)).filter((m) => m.id !== messageId).map((m) => `${m.direction}: ${m.body}`);
-    const verdict = await this.agent.classify(job, candidate, inbound.body, history, scope);
-    await this.repo.updateMessage(messageId, {
-      intent: verdict.intent,
-      intentConfidence: verdict.confidence,
-      metadata: { ...((inbound.metadata as Record<string, unknown> | null) ?? {}), rationale: verdict.rationale },
-    });
-    await this.ctx.audit.log({
-      actor: ACTOR,
-      action: 'REPLY_CLASSIFIED',
-      entityType: 'OutreachMessage',
-      entityId: messageId,
-      after: { intent: verdict.intent, confidence: verdict.confidence },
-      metadata: { threadId, matchId: match.id, rationale: verdict.rationale },
-    });
+    // A retried job finds the intent already stored: skip re-classification but resume the (idempotent)
+    // follow-up, so a crash after classification can never strand the conversation.
+    let intent: ReplyIntent;
+    if (inbound.intent) {
+      intent = inbound.intent;
+    } else {
+      const history = (await this.repo.listMessages(threadId)).filter((m) => m.id !== messageId).map((m) => `${m.direction}: ${m.body}`);
+      const verdict = await this.agent.classify(job, candidate, inbound.body, history, scope);
+      await this.repo.updateMessage(messageId, {
+        intent: verdict.intent,
+        intentConfidence: verdict.confidence,
+        metadata: { ...((inbound.metadata as Record<string, unknown> | null) ?? {}), rationale: verdict.rationale },
+      });
+      await this.ctx.audit.log({
+        actor: ACTOR,
+        action: 'REPLY_CLASSIFIED',
+        entityType: 'OutreachMessage',
+        entityId: messageId,
+        after: { intent: verdict.intent, confidence: verdict.confidence },
+        metadata: { threadId, matchId: match.id, rationale: verdict.rationale },
+      });
+      intent = verdict.intent;
+    }
 
-    switch (verdict.intent) {
+    switch (intent) {
       case 'POSITIVE_ACK': {
         if (match.state === MatchState.OUTREACH_SENT) {
-          const moved = await this.repo.transitionMatch(match.id, MatchState.OUTREACH_SENT, MatchState.ACKNOWLEDGED);
-          if (moved) {
-            await this.ctx.audit.log({
+          await transitionMatch(this.ctx, {
+            feature: 'outreach',
+            matchId: match.id,
+            from: MatchState.OUTREACH_SENT,
+            to: MatchState.ACKNOWLEDGED,
+            audit: {
               actor: ACTOR,
               action: 'STATE_CHANGED',
-              entityType: 'JobMatch',
-              entityId: match.id,
               before: { state: MatchState.OUTREACH_SENT },
               after: { state: MatchState.ACKNOWLEDGED },
               metadata: { trigger: 'POSITIVE_ACK', messageId },
-            });
-          }
+            },
+          });
         }
         const current = await this.repo.getMatch(match.id);
-        if (current?.state !== MatchState.ACKNOWLEDGED) return { intent: verdict.intent, action: 'no-transition' };
+        if (current?.state !== MatchState.ACKNOWLEDGED) return { intent, action: 'no-transition' };
         await this.queue.add(
           JOB_NAMES.sendSlotLink,
           { kind: 'send-slot-link', matchId: match.id, threadId },
           { jobId: IDEMPOTENCY.slotLink(match.id) },
         );
-        return { intent: verdict.intent, action: 'slot-link-queued' };
+        return { intent, action: 'slot-link-queued' };
       }
       case 'DECLINE': {
         // Outreach only owns the candidate-decline transitions (OUTREACH_SENT / ACKNOWLEDGED -> REJECTED).
         const owned: MatchState[] = [MatchState.OUTREACH_SENT, MatchState.ACKNOWLEDGED];
-        if (!owned.includes(match.state) || !matchMachine.can(match.state, MatchState.REJECTED)) {
-          return { intent: verdict.intent, action: 'no-transition' };
+        // Resume: we already rejected on this decline (crash before the closing message) -> just finish.
+        const resuming = match.state === MatchState.REJECTED && match.rejectedBy === ACTOR && thread.status !== ThreadStatus.CLOSED;
+        if (!resuming) {
+          if (!owned.includes(match.state) || !matchMachine.can(match.state, MatchState.REJECTED)) {
+            return { intent, action: 'no-transition' };
+          }
+          const moved = await transitionMatch(this.ctx, {
+            feature: 'outreach',
+            matchId: match.id,
+            from: match.state,
+            to: MatchState.REJECTED,
+            patch: { rejectedBy: ACTOR, rejectedAt: this.ctx.clock(), rejectedReason: 'Candidate declined' },
+            audit: {
+              actor: ACTOR,
+              action: 'STATE_CHANGED',
+              before: { state: match.state },
+              after: { state: MatchState.REJECTED },
+              metadata: { trigger: 'CANDIDATE_DECLINE', messageId },
+            },
+          });
+          if (!moved.ok) return { intent, action: 'no-transition' };
         }
-        const moved = await this.repo.transitionMatch(match.id, match.state, MatchState.REJECTED);
-        if (!moved) return { intent: verdict.intent, action: 'no-transition' };
         const { message } = await this.repo.addMessage({
           threadId,
           direction: 'OUTBOUND',
@@ -265,16 +327,7 @@ export class OutreachService {
           idempotencyKey: MESSAGE_KEYS.declineClose(match.id),
         });
         await this.repo.updateThread(threadId, { status: ThreadStatus.CLOSED, lastMessageAt: message.createdAt });
-        await this.ctx.audit.log({
-          actor: ACTOR,
-          action: 'STATE_CHANGED',
-          entityType: 'JobMatch',
-          entityId: match.id,
-          before: { state: match.state },
-          after: { state: MatchState.REJECTED },
-          metadata: { trigger: 'CANDIDATE_DECLINE', messageId },
-        });
-        return { intent: verdict.intent, action: 'rejected' };
+        return { intent, action: 'rejected' };
       }
       case 'QUESTION':
       default: {
@@ -426,8 +479,22 @@ export class OutreachService {
     const interviewToken = createToken(24);
     const booked = await this.repo.bookSlot(slotId, match.id, interviewToken, now);
     if (!booked) throw new ConflictError('That slot was just booked by someone else - please pick another');
-    const moved = await this.repo.transitionMatch(match.id, MatchState.ACKNOWLEDGED, MatchState.SLOT_SELECTED);
-    if (!moved) {
+    // State change + audit + INTERVIEW_SLOT_SELECTED outbox row commit together.
+    const moved = await transitionMatch(this.ctx, {
+      feature: 'outreach',
+      matchId: match.id,
+      from: MatchState.ACKNOWLEDGED,
+      to: MatchState.SLOT_SELECTED,
+      audit: {
+        actor: 'candidate',
+        action: 'SLOT_SELECTED',
+        before: { state: MatchState.ACKNOWLEDGED },
+        after: { state: MatchState.SLOT_SELECTED, slotId: booked.id, startsAt: booked.startsAt.toISOString() },
+        metadata: { threadId: thread.id },
+      },
+      events: [outboxMessage(EVENTS.INTERVIEW_SLOT_SELECTED, { matchId: match.id, slotId: booked.id, interviewToken }, match.id)],
+    });
+    if (!moved.ok) {
       await this.repo.releaseSlot(slotId, match.id);
       throw new ConflictError('Application state changed - please refresh');
     }
@@ -459,20 +526,6 @@ export class OutreachService {
       metadata: { interviewUrl: url, slotId: booked.id, startsAt: booked.startsAt.toISOString() },
     });
     await this.repo.updateThread(thread.id, { status: ThreadStatus.SCHEDULED, lastMessageAt: message.createdAt });
-    await this.ctx.audit.log({
-      actor: 'candidate',
-      action: 'SLOT_SELECTED',
-      entityType: 'JobMatch',
-      entityId: match.id,
-      before: { state: MatchState.ACKNOWLEDGED },
-      after: { state: MatchState.SLOT_SELECTED, slotId: booked.id, startsAt: booked.startsAt.toISOString() },
-      metadata: { threadId: thread.id },
-    });
-    await this.ctx.eventBus.publish(
-      EVENTS.INTERVIEW_SLOT_SELECTED,
-      { matchId: match.id, slotId: booked.id, interviewToken },
-      { idempotencyKey: match.id },
-    );
     return {
       matchState: MatchState.SLOT_SELECTED,
       slot: this.slotView(booked),

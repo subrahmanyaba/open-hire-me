@@ -1,14 +1,19 @@
-import type {
-  AddOptions,
-  AddResult,
-  ProcessOptions,
-  QueueCounts,
-  QueueErrorHandler,
-  QueueFactory,
-  QueueHandler,
-  QueueJob,
-  QueuePrimitive,
-  RepeatOptions,
+import { currentCorrelationId, runWithCorrelation } from '../correlation';
+import {
+  backoffDelay,
+  DEFAULT_BACKOFF,
+  DEFAULT_JOB_ATTEMPTS,
+  type Backoff,
+  type AddOptions,
+  type AddResult,
+  type ProcessOptions,
+  type QueueCounts,
+  type QueueErrorHandler,
+  type QueueFactory,
+  type QueueHandler,
+  type QueueJob,
+  type QueuePrimitive,
+  type RepeatOptions,
 } from './types';
 
 export interface MemoryQueueOptions {
@@ -19,12 +24,21 @@ export interface MemoryQueueOptions {
    */
   enableTimers?: boolean;
   onError?: QueueErrorHandler;
+  /**
+   * Virtual clock (ms) for retry backoff when timers are disabled: a failed attempt becomes 'delayed' until
+   * `clock()` passes its retry time (call `promoteDue()` / `drainAll()` after advancing the clock).
+   * Without timers AND without a clock, retries are immediate.
+   */
+  clock?: () => number;
 }
 
 interface JobRecord<T> {
   job: QueueJob<T>;
   attempts: number;
+  backoff: Backoff | false;
   state: 'delayed' | 'waiting' | 'active' | 'completed' | 'failed';
+  /** Virtual-clock retry time (timer-less mode). */
+  readyAt?: number;
 }
 
 interface RepeatRecord<T> {
@@ -52,6 +66,7 @@ export class MemoryQueue<T = unknown> implements QueuePrimitive<T> {
   private closed = false;
   private readonly enableTimers: boolean;
   private readonly onError?: QueueErrorHandler;
+  private readonly clock?: () => number;
 
   constructor(
     readonly name: string,
@@ -59,16 +74,21 @@ export class MemoryQueue<T = unknown> implements QueuePrimitive<T> {
   ) {
     this.enableTimers = options.enableTimers ?? true;
     this.onError = options.onError;
+    this.clock = options.clock;
   }
 
   async add(name: string, data: T, options: AddOptions = {}): Promise<AddResult> {
     if (options.jobId !== undefined) {
-      if (this.jobs.has(options.jobId)) return { id: options.jobId, deduped: true };
+      const existing = this.jobs.get(options.jobId);
+      // A permanently failed job does not block re-enqueueing the same idempotency key.
+      if (existing && existing.state !== 'failed') return { id: options.jobId, deduped: true };
     }
     const id = options.jobId ?? `${this.name}:${name}:${++this.counter}`;
+    const correlationId = options.correlationId !== undefined ? options.correlationId : currentCorrelationId();
     const record: JobRecord<T> = {
-      job: { id, name, data, attemptsMade: 0 },
-      attempts: Math.max(1, options.attempts ?? 1),
+      job: { id, name, data, attemptsMade: 0, correlationId },
+      attempts: Math.max(1, options.attempts ?? DEFAULT_JOB_ATTEMPTS),
+      backoff: options.backoff === undefined ? DEFAULT_BACKOFF : options.backoff,
       state: 'waiting',
     };
     this.jobs.set(id, record);
@@ -140,7 +160,25 @@ export class MemoryQueue<T = unknown> implements QueuePrimitive<T> {
     return this.handler !== undefined && (this.waiting.length > 0 || this.active > 0);
   }
 
+  /** Timer-less mode: moves retries whose virtual retry time has passed back to 'waiting'. Returns how many. */
+  promoteDue(): number {
+    if (!this.clock) return 0;
+    const now = this.clock();
+    let n = 0;
+    for (const r of this.jobs.values()) {
+      if (r.state === 'delayed' && r.readyAt !== undefined && r.readyAt <= now) {
+        r.state = 'waiting';
+        r.readyAt = undefined;
+        this.waiting.push(r);
+        n += 1;
+      }
+    }
+    if (n > 0) this.schedulePump();
+    return n;
+  }
+
   async drain(timeoutMs = 10_000): Promise<void> {
+    this.promoteDue();
     if (!this.isBusy()) return;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -194,30 +232,58 @@ export class MemoryQueue<T = unknown> implements QueuePrimitive<T> {
 
   private async runJob(handler: QueueHandler<T>, record: JobRecord<T>): Promise<void> {
     try {
-      await handler({ ...record.job });
+      await runWithCorrelation(record.job.correlationId, () => handler({ ...record.job }));
       record.state = 'completed';
     } catch (error) {
       record.job.attemptsMade += 1;
       const final = record.job.attemptsMade >= record.attempts;
-      this.onError?.({
-        queue: this.name,
-        jobId: record.job.id,
-        name: record.job.name,
-        error,
-        attemptsMade: record.job.attemptsMade,
-        final,
-      });
+      try {
+        this.onError?.({
+          queue: this.name,
+          jobId: record.job.id,
+          name: record.job.name,
+          error,
+          attemptsMade: record.job.attemptsMade,
+          final,
+          data: record.job.data,
+          correlationId: record.job.correlationId ?? null,
+        });
+      } catch {
+        // an error reporter must never wedge the queue
+      }
       if (final) {
         record.state = 'failed';
       } else {
-        record.state = 'waiting';
-        this.waiting.push(record);
+        this.scheduleRetry(record);
       }
     } finally {
       this.active -= 1;
       this.schedulePump();
       this.notifyIdle();
     }
+  }
+
+  private scheduleRetry(record: JobRecord<T>): void {
+    const delay = backoffDelay(record.backoff, record.job.attemptsMade);
+    if (delay > 0 && this.enableTimers && !this.closed) {
+      record.state = 'delayed';
+      const timer = setTimeout(() => {
+        this.delayTimers.delete(timer);
+        record.state = 'waiting';
+        this.waiting.push(record);
+        this.schedulePump();
+      }, delay);
+      timer.unref?.();
+      this.delayTimers.add(timer);
+      return;
+    }
+    if (delay > 0 && this.clock) {
+      record.state = 'delayed';
+      record.readyAt = this.clock() + delay;
+      return;
+    }
+    record.state = 'waiting';
+    this.waiting.push(record);
   }
 
   private notifyIdle(): void {
@@ -253,6 +319,7 @@ export function createMemoryQueueFactory(options: MemoryQueueOptions = {}): Memo
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       // Let any scheduled microtask pumps run before inspecting state.
+      for (const q of queues.values()) q.promoteDue();
       await Promise.resolve();
       const busy = [...queues.values()].filter((q) => q.isBusy());
       if (busy.length === 0) {

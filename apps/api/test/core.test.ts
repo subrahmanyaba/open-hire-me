@@ -200,7 +200,7 @@ describe('contracts', () => {
       sourcingCronEveryMs: 300000,
       sourcingBatchThreshold: 3,
       scheduleLinkTtlHours: 72,
-      anthropicModel: 'claude-sonnet-5-5',
+      anthropicModel: 'claude-opus-5-5',
     });
     expect(loadConfig({}).dataDriver).toBe('memory');
   });

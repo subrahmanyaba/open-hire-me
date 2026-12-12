@@ -60,12 +60,20 @@ async function call<T = Json>(app: FastifyInstance, method: InjectOptions['metho
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Waits for the pipeline: drains memory queues when available, then polls `done()`. */
+/**
+ * Waits for the pipeline: flushes the container's outbox relay (when ctx is a Container) and drains memory
+ * queues when available, until both are quiet; then polls `done()`.
+ */
 async function settle(ctx: FeatureContext, done: () => Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const drain = (ctx.queue as { drainAll?: (t?: number) => Promise<void> }).drainAll;
+  const outbox = (ctx as { outbox?: { drain(): Promise<{ processed: number }> } }).outbox;
   for (;;) {
-    if (drain) await drain(timeoutMs);
+    for (let round = 0; round < 100; round++) {
+      const flushed = outbox ? (await outbox.drain()).processed : 0;
+      if (drain) await drain(timeoutMs);
+      if (flushed === 0) break;
+    }
     if (await done()) return;
     if (Date.now() > deadline) throw new SeedError(`Timed out waiting for ${what}`);
     await sleep(drain ? 25 : 500);

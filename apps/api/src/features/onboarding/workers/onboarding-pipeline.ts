@@ -1,5 +1,5 @@
 import { ConflictError, errorMessage, NotFoundError } from '@platform/shared';
-import { EVENTS, type FeatureContext, type Job, type JobState } from '../../../core/contracts';
+import { EVENTS, outboxMessage, type FeatureContext, type Job, type JobState } from '../../../core/contracts';
 import { OnboardingAgent } from '../agent/onboarding-agent';
 import type { CreateJobInput, JobConstraints } from '../domain/job-input';
 import { JobConstraintsInputSchema } from '../domain/job-input';
@@ -93,7 +93,10 @@ export class OnboardingPipeline {
       throw err;
     }
 
-    const activated = await this.repo.transitionState(job.id, 'DRAFT', 'ACTIVE_SOURCING', { onboardedAt: this.ctx.clock() });
+    const activated = await this.repo.transitionState(job.id, 'DRAFT', 'ACTIVE_SOURCING', {
+      onboardedAt: this.ctx.clock(),
+      events: [outboxMessage(EVENTS.JOB_ONBOARDED, { jobId: job.id }, `job-onboarded:${job.id}`)],
+    });
     if (!activated) {
       // Someone else moved it (e.g. a concurrent onboarding or a CLOSE) - don't publish twice.
       return (await this.repo.findById(job.id)) ?? saved;
@@ -111,7 +114,6 @@ export class OnboardingPipeline {
         booleanQueries: activated.booleanQueries.length,
       },
     });
-    await this.ctx.eventBus.publish(EVENTS.JOB_ONBOARDED, { jobId: job.id }, { idempotencyKey: `job-onboarded:${job.id}` });
     return activated;
   }
 

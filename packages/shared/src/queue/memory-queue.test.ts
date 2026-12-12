@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { currentCorrelationId, runWithCorrelation } from '../correlation';
 import { createMemoryQueueFactory, MemoryQueue } from './memory-queue';
 
 describe('MemoryQueue', () => {
@@ -43,7 +44,7 @@ describe('MemoryQueue', () => {
       calls += 1;
       if (calls < 3) throw new Error('boom');
     });
-    await q.add('j', null, { attempts: 3 });
+    await q.add('j', null, { attempts: 3, backoff: false });
     await q.drain();
     expect(calls).toBe(3);
     expect(failures).toEqual([false, false]);
@@ -55,7 +56,7 @@ describe('MemoryQueue', () => {
     q.process(() => {
       throw new Error('always');
     });
-    await q.add('j', null, { attempts: 2 });
+    await q.add('j', null, { attempts: 2, backoff: false });
     await q.drain();
     expect((await q.counts()).failed).toBe(1);
   });
@@ -120,5 +121,63 @@ describe('MemoryQueue', () => {
     await factory.drainAll();
     expect(out).toEqual([10, 20]);
     await factory.closeAll();
+  });
+
+  it('defaults to 5 attempts and lets a permanently failed jobId be re-enqueued', async () => {
+    const finals: boolean[] = [];
+    const q = new MemoryQueue<string>('requeue', { enableTimers: false, onError: (f) => finals.push(f.final) });
+    let healthy = false;
+    let calls = 0;
+    q.process(() => {
+      calls += 1;
+      if (!healthy) throw new Error('downstream not ready');
+    });
+    await q.add('j', 'x', { jobId: 'report:1' });
+    await q.drain();
+    expect(calls).toBe(5);
+    expect(finals).toEqual([false, false, false, false, true]);
+    expect((await q.counts()).failed).toBe(1);
+
+    healthy = true;
+    const again = await q.add('j', 'x', { jobId: 'report:1' });
+    await q.drain();
+    expect(again.deduped).toBe(false);
+    expect(calls).toBe(6);
+    expect((await q.counts()).completed).toBe(1);
+    expect((await q.add('j', 'x', { jobId: 'report:1' })).deduped).toBe(true);
+  });
+
+  it('timer-less queues with a virtual clock hold retries until the backoff has elapsed', async () => {
+    let now = 0;
+    const q = new MemoryQueue<null>('virtual', { enableTimers: false, clock: () => now, onError: () => undefined });
+    let calls = 0;
+    q.process(() => {
+      calls += 1;
+      if (calls === 1) throw new Error('first attempt fails');
+    });
+    await q.add('j', null, { backoff: { type: 'exponential', delayMs: 1000 } });
+    await q.drain();
+    expect(calls).toBe(1);
+    expect((await q.counts()).delayed).toBe(1);
+    now = 999;
+    await q.drain();
+    expect(calls).toBe(1);
+    now = 1000;
+    await q.drain();
+    expect(calls).toBe(2);
+    expect((await q.counts()).completed).toBe(1);
+  });
+
+  it('runs each job inside the correlation id captured at add() time', async () => {
+    const q = new MemoryQueue<number>('corr');
+    const seen: Array<string | null> = [];
+    q.process(() => {
+      seen.push(currentCorrelationId());
+    });
+    await runWithCorrelation('req-1', () => q.add('n', 1));
+    await q.add('n', 2, { correlationId: 'explicit' });
+    await q.add('n', 3);
+    await q.drain();
+    expect(seen).toEqual(['req-1', 'explicit', null]);
   });
 });

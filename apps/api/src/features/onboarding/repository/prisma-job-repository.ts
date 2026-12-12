@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { toPgVector } from '@platform/shared';
-import type { Job, JobState } from '../../../core/contracts';
+import { Outbox, type Job, type JobState } from '../../../core/contracts';
 import type { JobListFilter, JobRepository, NewJob, SaveDecompositionInput, StateChangeExtras } from './job-repository';
 
 const asJson = (v: unknown) => JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue;
@@ -52,11 +52,15 @@ export class PrismaJobRepository implements JobRepository {
   }
 
   async transitionState(id: string, from: JobState, to: JobState, extras: StateChangeExtras = {}): Promise<Job | null> {
-    const { count } = await this.db.job.updateMany({
-      where: { id, state: from },
-      data: { state: to, ...(extras.onboardedAt ? { onboardedAt: extras.onboardedAt } : {}) },
+    // State change + outbox rows in one transaction (no lost JOB_ONBOARDED on a crash).
+    return this.db.$transaction(async (tx) => {
+      const { count } = await tx.job.updateMany({
+        where: { id, state: from },
+        data: { state: to, ...(extras.onboardedAt ? { onboardedAt: extras.onboardedAt } : {}) },
+      });
+      if (count === 0) return null;
+      if (extras.events?.length) await Outbox.enqueueMany(tx, extras.events);
+      return tx.job.findUnique({ where: { id } });
     });
-    if (count === 0) return null;
-    return this.db.job.findUnique({ where: { id } });
   }
 }

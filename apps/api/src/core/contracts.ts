@@ -3,11 +3,14 @@
  * MemoryStore and AppConfig. Features may import THIS file (types + constants) but no other core file.
  * See docs/CONTRACTS.md.
  */
+import { Prisma } from '@prisma/client';
 import type {
   AgentRun,
   AppSetting,
   AuditLog,
   ClientReport,
+  DeadLetter,
+  OutboxEvent,
   InterviewMessage,
   InterviewSession,
   InterviewSlot,
@@ -20,7 +23,19 @@ import type {
   SourcingBatch,
 } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
-import type { AgentRunLogger, AuditLogger, EventBus, LLMProvider, QueueFactory, TransitionTable } from '@platform/shared';
+import {
+  AppError,
+  createId,
+  currentCorrelationId,
+  InvalidTransitionError,
+  type AgentRunLogger,
+  type AuditLogger,
+  type EventBus,
+  type LLMGatewayConfig,
+  type LLMProvider,
+  type QueueFactory,
+  type TransitionTable,
+} from '@platform/shared';
 
 // Re-export Prisma row types so features can type repositories without importing @prisma/client directly
 // (importing @prisma/client in a feature is also allowed).
@@ -29,6 +44,8 @@ export type {
   AppSetting,
   AuditLog,
   ClientReport,
+  DeadLetter,
+  OutboxEvent,
   InterviewMessage,
   InterviewSession,
   InterviewSlot,
@@ -221,12 +238,18 @@ export interface AppConfig {
   queueDriver: 'bullmq' | 'memory';
   redisUrl: string;
   runWorkers: boolean;
+  /** Features whose workers this process runs (WORKER_FEATURES; every feature in memory-queue mode). */
+  workerFeatures: string[];
+  /** Outbox relay polling (OUTBOX_POLL_MS: default 500 ms memory / 1000 ms prisma; OUTBOX_BATCH_SIZE). */
+  outbox: { intervalMs?: number; batchSize: number };
   mockLlm: boolean;
   llmProvider: 'anthropic' | 'openai';
   anthropicApiKey?: string;
   anthropicModel: string;
   openaiApiKey?: string;
   openaiModel: string;
+  /** LLM gateway settings (real-LLM mode): providers, fallback, routes, retries, breaker, limits, budget. */
+  llmGateway: LLMGatewayConfig;
   sourcingCronEveryMs: number;
   sourcingBatchThreshold: number;
   scheduleLinkTtlHours: number;
@@ -257,6 +280,8 @@ export interface MemoryStore {
   AgentRun: AgentRun[];
   AuditLog: AuditLog[];
   AppSetting: AppSetting[];
+  OutboxEvent: OutboxEvent[];
+  DeadLetter: DeadLetter[];
 }
 
 export type MemoryTableName = keyof MemoryStore;
@@ -276,6 +301,8 @@ export function createMemoryStore(): MemoryStore {
     AgentRun: [],
     AuditLog: [],
     AppSetting: [],
+    OutboxEvent: [],
+    DeadLetter: [],
   };
 }
 
@@ -322,4 +349,374 @@ export function byMode<T>(
     return impls.prisma(ctx.db);
   }
   return impls.memory(ctx.memory);
+}
+
+// ---------------------------------------------------------------------------
+// State ownership (docs/CONTRACTS.md section 4)
+// ---------------------------------------------------------------------------
+
+export const FEATURE_NAMES = {
+  ONBOARDING: 'onboarding',
+  SOURCING: 'sourcing',
+  MATCHING: 'matching',
+  OUTREACH: 'outreach',
+  INTERVIEW: 'interview',
+  CLIENT_FEEDBACK: 'client-feedback',
+} as const;
+export type FeatureName = (typeof FEATURE_NAMES)[keyof typeof FEATURE_NAMES];
+
+/**
+ * Target MatchState -> the only feature allowed to write that transition. REJECTED has several owners, so it
+ * is keyed by the source state (matching: screening + HITL 1, outreach: candidate DECLINE, client-feedback:
+ * client decision).
+ */
+export const MATCH_OWNERSHIP: {
+  readonly [To in MatchState]: FeatureName | Readonly<Partial<Record<MatchState, FeatureName>>>;
+} = {
+  SOURCED: 'matching',
+  MATCHED: 'matching',
+  PENDING_HITL_APPROVAL: 'matching',
+  OUTREACH_SENT: 'outreach',
+  ACKNOWLEDGED: 'outreach',
+  SLOT_SELECTED: 'outreach',
+  INTERVIEW_IN_PROGRESS: 'interview',
+  SCORED: 'interview',
+  CLIENT_NOTIFIED: 'client-feedback',
+  HIRED: 'client-feedback',
+  REJECTED: {
+    SOURCED: 'matching',
+    MATCHED: 'matching',
+    PENDING_HITL_APPROVAL: 'matching',
+    OUTREACH_SENT: 'outreach',
+    ACKNOWLEDGED: 'outreach',
+    SCORED: 'client-feedback',
+    CLIENT_NOTIFIED: 'client-feedback',
+  },
+};
+
+/** Owner of the `from -> to` match transition (null when nobody may write it). */
+export function matchTransitionOwner(from: MatchState, to: MatchState): FeatureName | null {
+  const owner = MATCH_OWNERSHIP[to];
+  return typeof owner === 'string' ? owner : (owner[from] ?? null);
+}
+
+/** Features that own the state `state` (i.e. write some transition INTO it). */
+export function matchStateOwners(state: MatchState): FeatureName[] {
+  const owner = MATCH_OWNERSHIP[state];
+  return typeof owner === 'string' ? [owner] : [...new Set(Object.values(owner))];
+}
+
+export class TransitionOwnershipError extends AppError {
+  constructor(feature: string, from: string, to: string, owner: string | null) {
+    super(
+      'TRANSITION_NOT_OWNED',
+      `match: feature '${feature}' does not own ${from} -> ${to}${owner ? ` (owner: ${owner})` : ''}`,
+      403,
+      { feature, from, to, owner },
+    );
+  }
+}
+
+/** Pure check: throws InvalidTransitionError (illegal) or TransitionOwnershipError (not this feature's). */
+export function assertMatchTransition(feature: FeatureName, from: MatchState, to: MatchState): void {
+  if (!(MATCH_TRANSITIONS[from] ?? []).includes(to)) throw new InvalidTransitionError('match', from, to);
+  const owner = matchTransitionOwner(from, to);
+  if (owner !== feature) throw new TransitionOwnershipError(feature, from, to, owner);
+}
+
+// ---------------------------------------------------------------------------
+// Transactional outbox
+// ---------------------------------------------------------------------------
+
+export const OutboxStatus = { PENDING: 'PENDING', PUBLISHED: 'PUBLISHED', FAILED: 'FAILED' } as const;
+export type OutboxStatus = (typeof OutboxStatus)[keyof typeof OutboxStatus];
+
+/** One domain event to publish once the surrounding write commits. */
+export interface OutboxMessage<K extends EventName = EventName> {
+  event: K;
+  payload: EventPayloads[K];
+  /** Logical dedupe key (scoped per event: stored as '{event}:{key}'). */
+  idempotencyKey: string;
+  correlationId?: string | null;
+}
+
+/** Helper that keeps `event` and `payload` type-aligned. */
+export function outboxMessage<K extends EventName>(event: K, payload: EventPayloads[K], idempotencyKey: string): OutboxMessage<K> {
+  return { event, payload, idempotencyKey };
+}
+
+/** Prisma client or interactive-transaction client. */
+export type PrismaWriter = Prisma.TransactionClient | PrismaClient;
+export type OutboxTarget = PrismaWriter | MemoryStore;
+
+/** Extra writes committed atomically with a match transition (prisma: same transaction; memory: same tick). */
+export interface TxWrites {
+  prisma?: (tx: Prisma.TransactionClient) => Promise<void>;
+  /** Synchronous; validate BEFORE mutating (a throw aborts the whole write, nothing is applied). */
+  memory?: (memory: MemoryStore) => void;
+}
+
+function isMemoryStore(target: OutboxTarget): target is MemoryStore {
+  return Array.isArray((target as MemoryStore).OutboxEvent);
+}
+
+function toJsonValue(v: unknown): Prisma.JsonValue {
+  return v === undefined ? null : (JSON.parse(JSON.stringify(v)) as Prisma.JsonValue);
+}
+
+function toJsonInput(v: unknown): Prisma.InputJsonValue | typeof Prisma.DbNull | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return Prisma.DbNull;
+  return JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue;
+}
+
+function outboxRows(messages: OutboxMessage[], now: Date, correlationId: string | null) {
+  return messages.map((m) => ({
+    id: createId('obx'),
+    event: m.event,
+    payload: JSON.parse(JSON.stringify(m.payload)) as Prisma.InputJsonValue,
+    idempotencyKey: `${m.event}:${m.idempotencyKey}`,
+    correlationId: m.correlationId ?? correlationId,
+    status: OutboxStatus.PENDING,
+    attempts: 0,
+    availableAt: now,
+    publishedAt: null,
+    lastError: null,
+    createdAt: now,
+  }));
+}
+
+/**
+ * The outbox primitive. Write events with the SAME transaction (prisma) / in the same synchronous step
+ * (memory) as the state change that causes them; the relay (core/outbox) publishes them afterwards.
+ */
+export const Outbox = {
+  /** Enqueues one event. Duplicate idempotency keys are ignored. */
+  enqueue<K extends EventName>(
+    target: OutboxTarget,
+    event: K,
+    payload: EventPayloads[K],
+    opts: { idempotencyKey: string; correlationId?: string | null; now?: Date },
+  ): Promise<number> {
+    return Outbox.enqueueMany(target, [{ event, payload, idempotencyKey: opts.idempotencyKey, correlationId: opts.correlationId }], {
+      now: opts.now,
+    });
+  },
+
+  /**
+   * Enqueues several events; returns how many rows were inserted. In memory mode the insert happens
+   * synchronously (before the returned promise), so it is atomic with the caller's surrounding mutations.
+   */
+  enqueueMany(target: OutboxTarget, messages: OutboxMessage[], opts: { now?: Date; correlationId?: string | null } = {}): Promise<number> {
+    if (messages.length === 0) return Promise.resolve(0);
+    const rows = outboxRows(messages, opts.now ?? new Date(), opts.correlationId !== undefined ? opts.correlationId : currentCorrelationId());
+    if (isMemoryStore(target)) {
+      let inserted = 0;
+      for (const row of rows) {
+        if (target.OutboxEvent.some((r) => r.idempotencyKey === row.idempotencyKey)) continue;
+        target.OutboxEvent.push({ ...row, payload: row.payload as Prisma.JsonValue });
+        inserted += 1;
+      }
+      return Promise.resolve(inserted);
+    }
+    // ON CONFLICT DO NOTHING: a duplicate must not abort the surrounding transaction.
+    return target.outboxEvent.createMany({ data: rows, skipDuplicates: true }).then((r) => r.count);
+  },
+
+  /** Standalone write (own transaction) for events that are not tied to another row change. */
+  write(ctx: Pick<FeatureContext, 'mode' | 'db' | 'memory' | 'clock'>, messages: OutboxMessage[]): Promise<number> {
+    return Outbox.enqueueMany(ctx.mode === 'prisma' && ctx.db ? ctx.db : ctx.memory, messages, { now: ctx.clock() });
+  },
+};
+
+/**
+ * Runs `impl.prisma` inside one interactive transaction, or `impl.memory` synchronously (atomic in-process).
+ */
+export async function atomically<T>(
+  ctx: Pick<FeatureContext, 'mode' | 'db' | 'memory'>,
+  impl: { prisma: (tx: Prisma.TransactionClient) => Promise<T>; memory: (memory: MemoryStore) => T },
+): Promise<T> {
+  if (ctx.mode === 'prisma') {
+    if (!ctx.db) throw new Error("FeatureContext.mode is 'prisma' but ctx.db is null");
+    return ctx.db.$transaction((tx) => impl.prisma(tx));
+  }
+  return impl.memory(ctx.memory);
+}
+
+// ---------------------------------------------------------------------------
+// Central JobMatch writes: transition table + ownership + CAS + audit + outbox, atomically
+// ---------------------------------------------------------------------------
+
+/** JobMatch columns a feature may set alongside a transition. */
+export interface MatchPatchInput {
+  verdict?: MatchVerdict | null;
+  overallScore?: number | null;
+  vectorSimilarity?: number | null;
+  scores?: unknown;
+  evidence?: unknown;
+  fairnessNotes?: unknown;
+  redactedProfile?: unknown;
+  gaps?: string[];
+  approvedBy?: string | null;
+  approvedAt?: Date | null;
+  approvalNote?: string | null;
+  rejectedBy?: string | null;
+  rejectedAt?: Date | null;
+  rejectedReason?: string | null;
+}
+
+export interface MatchAuditInput {
+  actor: string;
+  /** Default 'MATCH_STATE_CHANGED'. */
+  action?: string;
+  /** Default { state: from }. */
+  before?: unknown;
+  /** Default { state: to }. */
+  after?: unknown;
+  metadata?: Record<string, unknown>;
+}
+
+interface MatchWriteCommon {
+  feature: FeatureName;
+  matchId: string;
+  patch?: MatchPatchInput;
+  /** AuditLog row written in the same transaction. Default: { actor: feature, action: 'MATCH_STATE_CHANGED' }; false = none. */
+  audit?: MatchAuditInput | false;
+  /** Outbox rows written in the same transaction. */
+  events?: OutboxMessage[];
+  /** Extra compare-and-set guard: approvedAt must still be null. */
+  requireNotApproved?: boolean;
+  /** Extra writes committed in the same transaction, after the CAS succeeded. */
+  also?: TxWrites;
+  /** Default: the current async context's correlation id. */
+  correlationId?: string | null;
+}
+
+export interface TransitionMatchInput extends MatchWriteCommon {
+  from: MatchState;
+  to: MatchState;
+}
+
+export interface PatchMatchInput extends MatchWriteCommon {
+  /** The match must still be in this state (compare-and-set). */
+  expectState: MatchState;
+}
+
+/** ok:false = lost the compare-and-set (the match is not in `from` any more, or the guard failed). */
+export type MatchWriteResult = { ok: true; match: JobMatch } | { ok: false; match: JobMatch | null };
+
+type WriteCtx = Pick<FeatureContext, 'mode' | 'db' | 'memory' | 'clock'>;
+
+const MATCH_JSON_FIELDS = ['scores', 'evidence', 'fairnessNotes', 'redactedProfile'] as const;
+
+/**
+ * THE way to move a JobMatch between states. Validates the transition table and ownership (throws
+ * InvalidTransitionError / TransitionOwnershipError), then - in ONE transaction (prisma) or one synchronous
+ * step (memory) - does compare-and-set `state = from -> to` (+ `patch`), writes the AuditLog row and the
+ * outbox rows. Returns { ok: false } when the compare-and-set loses.
+ */
+export async function transitionMatch(ctx: WriteCtx, input: TransitionMatchInput): Promise<MatchWriteResult> {
+  assertMatchTransition(input.feature, input.from, input.to);
+  const now = ctx.clock();
+  return writeMatch(ctx, input, input.from, { ...(input.patch ?? {}), state: input.to, stateChangedAt: now }, {
+    action: 'MATCH_STATE_CHANGED',
+    before: { state: input.from },
+    after: { state: input.to },
+  });
+}
+
+/**
+ * Non-transition JobMatch update (e.g. recording the HITL approval) with the same CAS + audit + outbox
+ * atomicity. The feature must own `expectState`.
+ */
+export async function patchMatch(ctx: WriteCtx, input: PatchMatchInput): Promise<MatchWriteResult> {
+  const owners = matchStateOwners(input.expectState);
+  if (!owners.includes(input.feature)) {
+    throw new TransitionOwnershipError(input.feature, input.expectState, input.expectState, owners.join('|'));
+  }
+  return writeMatch(ctx, input, input.expectState, { ...(input.patch ?? {}) }, {
+    action: 'MATCH_UPDATED',
+    before: { state: input.expectState },
+    after: { state: input.expectState },
+  });
+}
+
+async function writeMatch(
+  ctx: WriteCtx,
+  input: MatchWriteCommon,
+  expectState: MatchState,
+  data: MatchPatchInput & { state?: MatchState; stateChangedAt?: Date },
+  auditDefaults: { action: string; before: unknown; after: unknown },
+): Promise<MatchWriteResult> {
+  const now = ctx.clock();
+  const correlationId = input.correlationId !== undefined ? input.correlationId : currentCorrelationId();
+  const events = input.events ?? [];
+  const audit =
+    input.audit === false
+      ? null
+      : {
+          id: createId(),
+          actor: input.audit?.actor ?? input.feature,
+          action: input.audit?.action ?? auditDefaults.action,
+          entityType: 'JobMatch',
+          entityId: input.matchId,
+          before: input.audit?.before ?? auditDefaults.before,
+          after: input.audit?.after ?? auditDefaults.after,
+          metadata: input.audit?.metadata,
+          correlationId,
+          createdAt: now,
+        };
+
+  if (ctx.mode === 'prisma') {
+    const db = ctx.db;
+    if (!db) throw new Error("FeatureContext.mode is 'prisma' but ctx.db is null");
+    return db.$transaction(async (tx) => {
+      const { scores, evidence, fairnessNotes, redactedProfile, ...rest } = data;
+      const res = await tx.jobMatch.updateMany({
+        where: { id: input.matchId, state: expectState, ...(input.requireNotApproved ? { approvedAt: null } : {}) },
+        data: {
+          ...rest,
+          scores: toJsonInput(scores),
+          evidence: toJsonInput(evidence),
+          fairnessNotes: toJsonInput(fairnessNotes),
+          redactedProfile: toJsonInput(redactedProfile),
+        },
+      });
+      if (res.count === 0) return { ok: false as const, match: await tx.jobMatch.findUnique({ where: { id: input.matchId } }) };
+      await input.also?.prisma?.(tx);
+      if (audit) {
+        await tx.auditLog.create({
+          data: {
+            ...audit,
+            before: toJsonInput(audit.before),
+            after: toJsonInput(audit.after),
+            metadata: toJsonInput(audit.metadata),
+          },
+        });
+      }
+      await Outbox.enqueueMany(tx, events, { now, correlationId });
+      return { ok: true as const, match: await tx.jobMatch.findUniqueOrThrow({ where: { id: input.matchId } }) };
+    });
+  }
+
+  // Memory: everything below runs synchronously (no await before the last mutation) => atomic in-process.
+  const m = ctx.memory;
+  const row = m.JobMatch.find((r) => r.id === input.matchId);
+  if (!row || row.state !== expectState || (input.requireNotApproved && row.approvedAt !== null)) {
+    return { ok: false, match: row ?? null };
+  }
+  input.also?.memory?.(m);
+  const clean = Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined)) as Record<string, unknown>;
+  for (const k of MATCH_JSON_FIELDS) if (k in clean) clean[k] = clean[k] === null ? null : toJsonValue(clean[k]);
+  Object.assign(row, clean, { updatedAt: now });
+  if (audit) {
+    m.AuditLog.push({
+      ...audit,
+      before: toJsonValue(audit.before),
+      after: toJsonValue(audit.after),
+      metadata: audit.metadata === undefined ? null : toJsonValue(audit.metadata),
+    });
+  }
+  void Outbox.enqueueMany(m, events, { now, correlationId });
+  return { ok: true, match: row };
 }

@@ -1,5 +1,5 @@
 import { createId } from '@platform/shared';
-import type { Job, JobState, MemoryStore } from '../../../core/contracts';
+import { Outbox, type Job, type JobState, type MemoryStore } from '../../../core/contracts';
 import type { JobListFilter, JobRepository, NewJob, SaveDecompositionInput, StateChangeExtras } from './job-repository';
 
 const clone = <T>(v: T): T => structuredClone(v);
@@ -61,6 +61,8 @@ export class InMemoryJobRepository implements JobRepository {
     row.state = to;
     if (extras.onboardedAt) row.onboardedAt = extras.onboardedAt;
     row.updatedAt = this.clock();
+    // Synchronous with the state change above => atomic in-process.
+    if (extras.events?.length) void Outbox.enqueueMany(this.memory, extras.events, { now: this.clock() });
     return clone(row);
   }
 

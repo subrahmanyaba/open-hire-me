@@ -3,7 +3,17 @@
  * (or -> REJECTED) and the approve / reject decisions.
  */
 import { ConflictError, embed, MockLLMProvider, NotFoundError } from '@platform/shared';
-import { EVENTS, type FeatureContext, type JobMatch, type MatchState } from '../../../core/contracts';
+import {
+  EVENTS,
+  outboxMessage,
+  patchMatch,
+  transitionMatch,
+  type FeatureContext,
+  type JobMatch,
+  type MatchPatchInput,
+  type MatchState,
+  type OutboxMessage,
+} from '../../../core/contracts';
 import { MatchingAgent } from '../agent/matching-agent';
 import { mockEvaluateCandidate } from '../agent/mock-handler';
 import { EVALUATE_TOOL_NAME } from '../agent/rubric-tool';
@@ -12,8 +22,7 @@ import { buildFairnessNotes } from '../domain/fairness';
 import { jobEmbeddingText, toJobCriteria } from '../domain/job-criteria';
 import { toCandidateProfile } from '../domain/profile';
 import { redactProfile } from '../domain/redaction';
-import { matchStateMachine } from '../domain/state';
-import type { MatchingRepository, MatchPatch } from '../repository/matching-repository';
+import type { MatchingRepository } from '../repository/matching-repository';
 
 export const MATCHING_ACTOR = 'MatchingAgent';
 const SKIP_JOB_STATES = new Set(['CLOSED', 'PAUSED']);
@@ -50,20 +59,54 @@ export class MatchingService {
     this.agent = new MatchingAgent({ llm: ctx.llm, agentRuns: ctx.agentRuns, clock: ctx.clock });
   }
 
-  private async transition(match: JobMatch, to: MatchState, patch: MatchPatch, actor: string, metadata?: Record<string, unknown>) {
-    matchStateMachine.assert(match.state, to);
-    const updated = await this.repo.updateMatch(match.id, { ...patch, state: to, stateChangedAt: this.ctx.clock() }, { state: match.state });
-    if (!updated) throw new ConflictError(`Match ${match.id} changed concurrently (expected ${match.state})`);
-    await this.ctx.audit.log({
-      actor,
-      action: 'MATCH_STATE_CHANGED',
-      entityType: 'JobMatch',
-      entityId: match.id,
-      before: { state: match.state },
-      after: { state: to, verdict: updated.verdict, overallScore: updated.overallScore },
-      metadata: { jobId: match.jobId, candidateId: match.candidateId, ...metadata },
+  /** State change + audit row + outbox events, atomically (core transitionMatch). Lost CAS -> ConflictError (retried). */
+  private async transition(
+    match: JobMatch,
+    to: MatchState,
+    patch: MatchPatchInput,
+    actor: string,
+    metadata?: Record<string, unknown>,
+    events?: OutboxMessage[],
+  ) {
+    const res = await transitionMatch(this.ctx, {
+      feature: 'matching',
+      matchId: match.id,
+      from: match.state,
+      to,
+      patch,
+      events,
+      audit: {
+        actor,
+        action: 'MATCH_STATE_CHANGED',
+        before: { state: match.state },
+        after: {
+          state: to,
+          verdict: patch.verdict !== undefined ? patch.verdict : match.verdict,
+          overallScore: patch.overallScore !== undefined ? patch.overallScore : match.overallScore,
+        },
+        metadata: { jobId: match.jobId, candidateId: match.candidateId, ...metadata },
+      },
     });
-    return updated;
+    if (!res.ok) throw new ConflictError(`Match ${match.id} changed concurrently (expected ${match.state})`);
+    return res.match;
+  }
+
+  /** MATCHED -> REJECTED (below threshold) or -> PENDING_HITL_APPROVAL (+ MATCH_PENDING_APPROVAL, same transaction). */
+  private async finishMatched(match: JobMatch): Promise<ProcessOutcome> {
+    if (match.verdict === 'REJECT') {
+      const done = await this.transition(
+        match,
+        'REJECTED',
+        { rejectedBy: MATCHING_ACTOR, rejectedAt: this.ctx.clock(), rejectedReason: `Score ${match.overallScore} below threshold` },
+        MATCHING_ACTOR,
+        { reason: 'BELOW_THRESHOLD' },
+      );
+      return { status: 'processed', matchId: done.id, state: done.state };
+    }
+    const pending = await this.transition(match, 'PENDING_HITL_APPROVAL', {}, MATCHING_ACTOR, undefined, [
+      outboxMessage(EVENTS.MATCH_PENDING_APPROVAL, { matchId: match.id, jobId: match.jobId, candidateId: match.candidateId }, match.id),
+    ]);
+    return { status: 'processed', matchId: pending.id, state: pending.state };
   }
 
   async processPair(input: MatchPairInput): Promise<ProcessOutcome> {
@@ -73,6 +116,8 @@ export class MatchingService {
     if (SKIP_JOB_STATES.has(job.state)) return { status: 'skipped', reason: `job is ${job.state}` };
 
     let match = await this.repo.createMatch(input);
+    // A retry after a crash between the MATCHED and the next transition resumes instead of stranding the match.
+    if (match.state === 'MATCHED' && match.verdict) return this.finishMatched(match);
     if (match.state !== 'SOURCED') return { status: 'skipped', reason: `already ${match.state}`, matchId: match.id };
 
     // 1. PII redaction - before ANY scoring / embedding / LLM call.
@@ -103,7 +148,7 @@ export class MatchingService {
       unverified: evaluation.unverified,
     });
 
-    const data: MatchPatch = {
+    const data: MatchPatchInput = {
       verdict: evaluation.verdict,
       overallScore: evaluation.overallScore,
       vectorSimilarity: Math.round(similarity * 10000) / 10000,
@@ -131,24 +176,7 @@ export class MatchingService {
     }
 
     match = await this.transition(match, 'MATCHED', data, MATCHING_ACTOR, { verdict: evaluation.verdict });
-    if (evaluation.verdict === 'REJECT') {
-      const done = await this.transition(
-        match,
-        'REJECTED',
-        { rejectedBy: MATCHING_ACTOR, rejectedAt: this.ctx.clock(), rejectedReason: `Score ${evaluation.overallScore} below threshold` },
-        MATCHING_ACTOR,
-        { reason: 'BELOW_THRESHOLD' },
-      );
-      return { status: 'processed', matchId: done.id, state: done.state };
-    }
-
-    const pending = await this.transition(match, 'PENDING_HITL_APPROVAL', {}, MATCHING_ACTOR);
-    await this.ctx.eventBus.publish(
-      EVENTS.MATCH_PENDING_APPROVAL,
-      { matchId: pending.id, jobId: pending.jobId, candidateId: pending.candidateId },
-      { idempotencyKey: pending.id },
-    );
-    return { status: 'processed', matchId: pending.id, state: pending.state };
+    return this.finishMatched(match);
   }
 
   async approve(matchId: string, recruiter: string, note: string | null): Promise<JobMatch> {
@@ -160,24 +188,25 @@ export class MatchingService {
     if (match.approvedAt) throw new ConflictError('Match already approved for outreach', { approvedBy: match.approvedBy });
 
     const now = this.ctx.clock();
-    const updated = await this.repo.updateMatch(
+    // Approval columns + audit row + OUTREACH_APPROVED outbox row commit together: a crash can no longer leave an
+    // approved match whose event was never published (re-approve would be rejected and nothing would retry).
+    const res = await patchMatch(this.ctx, {
+      feature: 'matching',
       matchId,
-      { approvedBy: recruiter, approvedAt: now, approvalNote: note },
-      { state: 'PENDING_HITL_APPROVAL', notApproved: true },
-    );
-    if (!updated) throw new ConflictError('Match was modified concurrently; reload and retry');
-
-    await this.ctx.audit.log({
-      actor: recruiter,
-      action: 'MATCH_APPROVED_FOR_OUTREACH',
-      entityType: 'JobMatch',
-      entityId: matchId,
-      before: { state: match.state, approvedAt: null },
-      after: { state: updated.state, approvedBy: recruiter, approvedAt: now.toISOString() },
-      metadata: { note, jobId: match.jobId, candidateId: match.candidateId, verdict: match.verdict },
+      expectState: 'PENDING_HITL_APPROVAL',
+      requireNotApproved: true,
+      patch: { approvedBy: recruiter, approvedAt: now, approvalNote: note },
+      audit: {
+        actor: recruiter,
+        action: 'MATCH_APPROVED_FOR_OUTREACH',
+        before: { state: match.state, approvedAt: null },
+        after: { state: match.state, approvedBy: recruiter, approvedAt: now.toISOString() },
+        metadata: { note, jobId: match.jobId, candidateId: match.candidateId, verdict: match.verdict },
+      },
+      events: [outboxMessage(EVENTS.OUTREACH_APPROVED, { matchId }, matchId)],
     });
-    await this.ctx.eventBus.publish(EVENTS.OUTREACH_APPROVED, { matchId }, { idempotencyKey: matchId });
-    return updated;
+    if (!res.ok) throw new ConflictError('Match was modified concurrently; reload and retry');
+    return res.match;
   }
 
   async reject(matchId: string, recruiter: string, reason: string): Promise<JobMatch> {
@@ -189,23 +218,22 @@ export class MatchingService {
     if (match.approvedAt) throw new ConflictError('Match already approved for outreach', { approvedBy: match.approvedBy });
 
     const now = this.ctx.clock();
-    matchStateMachine.assert(match.state, 'REJECTED');
-    const updated = await this.repo.updateMatch(
+    const res = await transitionMatch(this.ctx, {
+      feature: 'matching',
       matchId,
-      { state: 'REJECTED', stateChangedAt: now, rejectedBy: recruiter, rejectedAt: now, rejectedReason: reason },
-      { state: match.state, notApproved: true },
-    );
-    if (!updated) throw new ConflictError('Match was modified concurrently; reload and retry');
-
-    await this.ctx.audit.log({
-      actor: recruiter,
-      action: 'MATCH_REJECTED',
-      entityType: 'JobMatch',
-      entityId: matchId,
-      before: { state: match.state },
-      after: { state: 'REJECTED', rejectedBy: recruiter, rejectedReason: reason },
-      metadata: { jobId: match.jobId, candidateId: match.candidateId, verdict: match.verdict, gate: 'HITL_1' },
+      from: match.state,
+      to: 'REJECTED',
+      requireNotApproved: true,
+      patch: { rejectedBy: recruiter, rejectedAt: now, rejectedReason: reason },
+      audit: {
+        actor: recruiter,
+        action: 'MATCH_REJECTED',
+        before: { state: match.state },
+        after: { state: 'REJECTED', rejectedBy: recruiter, rejectedReason: reason },
+        metadata: { jobId: match.jobId, candidateId: match.candidateId, verdict: match.verdict, gate: 'HITL_1' },
+      },
     });
-    return updated;
+    if (!res.ok) throw new ConflictError('Match was modified concurrently; reload and retry');
+    return res.match;
   }
 }

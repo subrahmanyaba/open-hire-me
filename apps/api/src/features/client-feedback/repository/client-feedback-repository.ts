@@ -1,7 +1,8 @@
 /**
  * client-feedback - scoped data access. Reads Job / JobMatch / SourcedCandidate / InterviewSession /
- * InterviewMessage / AgentRun / AuditLog (owned by others); writes ClientReport, AppSetting and the
- * JobMatch transitions this feature owns (SCORED -> CLIENT_NOTIFIED -> HIRED | REJECTED).
+ * InterviewMessage / AgentRun / AuditLog (owned by others); writes ClientReport and AppSetting. The JobMatch
+ * transitions this feature owns (SCORED -> CLIENT_NOTIFIED -> HIRED | REJECTED) go through core
+ * `transitionMatch`, with the report update riding in the same transaction via `reportWrites`.
  */
 import { ConflictError } from '@platform/shared';
 import type { Prisma, PrismaClient } from '@prisma/client';
@@ -14,9 +15,9 @@ import type {
   InterviewSession,
   Job,
   JobMatch,
-  MatchState,
   MemoryStore,
   SourcedCandidate,
+  TxWrites,
 } from '../../../core/contracts';
 
 export interface NewClientReport {
@@ -59,8 +60,8 @@ export interface ClientFeedbackRepository {
   createReport(data: NewClientReport): Promise<ClientReport | null>;
   /** Compare-and-set on status; throws ConflictError if the report is no longer in `expectedStatus`. */
   updateReport(id: string, expectedStatus: ClientReportStatus, patch: ClientReportPatch): Promise<ClientReport>;
-  /** Compare-and-set on match state; throws ConflictError if the match moved meanwhile. */
-  transitionMatch(matchId: string, from: MatchState, to: MatchState): Promise<JobMatch>;
+  /** `updateReport` as extra writes for core `transitionMatch` (same transaction; ConflictError if the CAS fails). */
+  reportWrites(id: string, expectedStatus: ClientReportStatus, patch: ClientReportPatch): TxWrites;
 
   getSetting(key: string): Promise<unknown | undefined>;
   setSetting(key: string, value: unknown): Promise<void>;
@@ -163,14 +164,16 @@ export class InMemoryClientFeedbackRepository implements ClientFeedbackRepositor
     if (brief !== undefined) row.brief = JSON.parse(JSON.stringify(brief)) as Prisma.JsonValue;
     return row;
   }
-  async transitionMatch(matchId: string, from: MatchState, to: MatchState) {
-    const row = this.m.JobMatch.find((x) => x.id === matchId);
-    if (!row || row.state !== from) throw new ConflictError(`JobMatch '${matchId}' is no longer ${from}`);
-    const now = this.clock();
-    row.state = to;
-    row.stateChangedAt = now;
-    row.updatedAt = now;
-    return row;
+  reportWrites(id: string, expectedStatus: ClientReportStatus, patch: ClientReportPatch): TxWrites {
+    return {
+      memory: (m) => {
+        const row = m.ClientReport.find((r) => r.id === id);
+        if (!row || row.status !== expectedStatus) throw new ConflictError(`ClientReport '${id}' is no longer ${expectedStatus}`);
+        const { brief, ...rest } = patch;
+        Object.assign(row, rest, { updatedAt: this.clock() });
+        if (brief !== undefined) row.brief = JSON.parse(JSON.stringify(brief)) as Prisma.JsonValue;
+      },
+    };
   }
 
   async getSetting(key: string) {
@@ -267,13 +270,17 @@ export class PrismaClientFeedbackRepository implements ClientFeedbackRepository 
     if (res.count === 0) throw new ConflictError(`ClientReport '${id}' is no longer ${expectedStatus}`);
     return this.db.clientReport.findUniqueOrThrow({ where: { id } });
   }
-  async transitionMatch(matchId: string, from: MatchState, to: MatchState) {
-    const res = await this.db.jobMatch.updateMany({
-      where: { id: matchId, state: from },
-      data: { state: to, stateChangedAt: this.clock() },
-    });
-    if (res.count === 0) throw new ConflictError(`JobMatch '${matchId}' is no longer ${from}`);
-    return this.db.jobMatch.findUniqueOrThrow({ where: { id: matchId } });
+  reportWrites(id: string, expectedStatus: ClientReportStatus, patch: ClientReportPatch): TxWrites {
+    return {
+      prisma: async (tx) => {
+        const { brief, ...rest } = patch;
+        const res = await tx.clientReport.updateMany({
+          where: { id, status: expectedStatus },
+          data: { ...rest, ...(brief !== undefined ? { brief: asJson(brief) } : {}) },
+        });
+        if (res.count === 0) throw new ConflictError(`ClientReport '${id}' is no longer ${expectedStatus}`);
+      },
+    };
   }
 
   async getSetting(key: string) {

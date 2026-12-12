@@ -17,6 +17,7 @@ export interface AgentRunFilter {
   matchId?: string;
   agentName?: string;
   featureName?: string;
+  correlationId?: string;
   limit: number;
 }
 
@@ -24,6 +25,7 @@ export interface AuditLogFilter {
   entityId?: string;
   entityType?: string;
   actor?: string;
+  correlationId?: string;
   limit: number;
 }
 
@@ -56,7 +58,8 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
         (!f.batchId || r.batchId === f.batchId) &&
         (!f.matchId || r.matchId === f.matchId) &&
         (!f.agentName || r.agentName === f.agentName) &&
-        (!f.featureName || r.featureName === f.featureName),
+        (!f.featureName || r.featureName === f.featureName) &&
+        (!f.correlationId || r.correlationId === f.correlationId),
     )
       .slice()
       .sort(byNewest)
@@ -68,7 +71,8 @@ export class InMemoryObservabilityRepository implements ObservabilityRepository 
       (r) =>
         (!f.entityId || r.entityId === f.entityId) &&
         (!f.entityType || r.entityType === f.entityType) &&
-        (!f.actor || r.actor === f.actor),
+        (!f.actor || r.actor === f.actor) &&
+        (!f.correlationId || r.correlationId === f.correlationId),
     )
       .slice()
       .sort(byNewest)
@@ -106,6 +110,7 @@ export class PrismaObservabilityRepository implements ObservabilityRepository {
         matchId: f.matchId,
         agentName: f.agentName,
         featureName: f.featureName,
+        correlationId: f.correlationId,
       },
       orderBy: { createdAt: 'desc' },
       take: f.limit,
@@ -114,7 +119,7 @@ export class PrismaObservabilityRepository implements ObservabilityRepository {
 
   auditLogs(f: AuditLogFilter): Promise<AuditLog[]> {
     return this.db.auditLog.findMany({
-      where: { entityId: f.entityId, entityType: f.entityType, actor: f.actor },
+      where: { entityId: f.entityId, entityType: f.entityType, actor: f.actor, correlationId: f.correlationId },
       orderBy: { createdAt: 'desc' },
       take: f.limit,
     });

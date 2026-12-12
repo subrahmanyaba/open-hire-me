@@ -2,6 +2,7 @@
 export * from './errors';
 export * from './ids';
 export * from './zod';
+export * from './correlation';
 
 // Core primitives
 export * from './state-machine';
@@ -23,3 +24,7 @@ export * from './llm/anthropic-provider';
 export * from './llm/openai-provider';
 export * from './llm/factory';
 export * from './llm/embedding';
+export * from './llm/llm-error';
+export * from './llm/resilience';
+export * from './llm/gateway';
+export * from './llm/gateway-config';

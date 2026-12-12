@@ -1,3 +1,4 @@
+import { currentCorrelationId } from './correlation';
 import { createId } from './ids';
 
 // ---------------------------------------------------------------------------
@@ -14,11 +15,18 @@ export interface AuditEntry {
   before?: unknown;
   after?: unknown;
   metadata?: Record<string, unknown>;
+  /** Defaults to the current async context's correlation id. */
+  correlationId?: string | null;
 }
 
 export interface AuditRecord extends AuditEntry {
   id: string;
   createdAt: Date;
+  correlationId: string | null;
+}
+
+function auditRecord(entry: AuditEntry, now: Date): AuditRecord {
+  return { ...entry, id: createId(), createdAt: now, correlationId: entry.correlationId ?? currentCorrelationId() };
 }
 
 export interface AuditLogger {
@@ -30,7 +38,7 @@ export class MemoryAuditLogger implements AuditLogger {
   constructor(private readonly clock: () => Date = () => new Date()) {}
 
   async log(entry: AuditEntry): Promise<AuditRecord> {
-    const record: AuditRecord = { ...entry, id: createId(), createdAt: this.clock() };
+    const record = auditRecord(entry, this.clock());
     this.records.push(record);
     return record;
   }
@@ -44,7 +52,7 @@ export class SinkAuditLogger implements AuditLogger {
   ) {}
 
   async log(entry: AuditEntry): Promise<AuditRecord> {
-    const record: AuditRecord = { ...entry, id: createId(), createdAt: this.clock() };
+    const record = auditRecord(entry, this.clock());
     await this.sink(record);
     return record;
   }
@@ -90,6 +98,12 @@ export interface AgentRunRecord {
   output: unknown;
   startedAt: Date;
   finishedAt: Date;
+  /** Filled by the loggers from the current async context when absent. */
+  correlationId?: string | null;
+}
+
+function withCorrelation(record: AgentRunRecord): AgentRunRecord {
+  return record.correlationId === undefined ? { ...record, correlationId: currentCorrelationId() } : record;
 }
 
 export interface AgentRunLogger {
@@ -99,14 +113,14 @@ export interface AgentRunLogger {
 export class MemoryAgentRunLogger implements AgentRunLogger {
   readonly records: AgentRunRecord[] = [];
   async log(record: AgentRunRecord): Promise<void> {
-    this.records.push(record);
+    this.records.push(withCorrelation(record));
   }
 }
 
 export class SinkAgentRunLogger implements AgentRunLogger {
   constructor(private readonly sink: (record: AgentRunRecord) => Promise<void> | void) {}
   async log(record: AgentRunRecord): Promise<void> {
-    await this.sink(record);
+    await this.sink(withCorrelation(record));
   }
 }
 
