@@ -38,7 +38,7 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "light-my-request": "^6.6.0",
+    "light-my-request": "^7.0.0",
     "prisma": "^6.19.0"
   }
 }
